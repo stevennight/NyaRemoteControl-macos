@@ -1,0 +1,87 @@
+name: NyaRemoteControl
+options:
+  bundleIdPrefix: com.nyaremote
+  deploymentTarget:
+    macOS: "13.0"
+  xcodeVersion: "15.0"
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    SWIFT_VERSION: "5.9"
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/macos/Bridging/include"
+    LIBRARY_SEARCH_PATHS:
+      - "$(SRCROOT)/target/universal"
+      - "$(SRCROOT)/target/release"
+      - "$(SRCROOT)/target/debug"
+
+targets:
+  NyaMacCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: macos/NyaMacCore
+    settings:
+      base:
+        OTHER_LDFLAGS: ["-lnya_macos_core"]
+
+  NyaRemoteControl:
+    type: application
+    platform: macOS
+    sources:
+      - path: macos/App
+    dependencies:
+      - target: NyaMacCore
+      - sdk: AppKit.framework
+      - sdk: WebKit.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: GameController.framework
+      - sdk: CoreHaptics.framework
+      - sdk: ServiceManagement.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nyaremote.client
+        INFOPLIST_KEY_LSUIElement: false
+        OTHER_LDFLAGS: ["-lnya_macos_core"]
+    info:
+      path: macos/App/Info.plist
+      properties:
+        CFBundleDisplayName: NyaRemoteControl
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.nyaremote.pair
+            CFBundleURLSchemes:
+              - nyaremote
+        NSMicrophoneUsageDescription: "将本机麦克风声音传送到远程被控电脑"
+        NSScreenCaptureUsageDescription: "允许远程控制端查看此 Mac 的屏幕画面与系统声音"
+
+  NyaHostAgent:
+    type: tool
+    platform: macOS
+    sources:
+      - path: macos/HostAgent
+    dependencies:
+      - target: NyaMacCore
+      - sdk: AppKit.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+      - sdk: IOKit.framework
+
+  NyaMacCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: macos/Tests
+    dependencies:
+      - target: NyaMacCore

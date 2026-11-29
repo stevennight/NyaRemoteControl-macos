@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/nya-macos-core",
+    "rust/nya-host-core",
+    "rust/nya-host-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"

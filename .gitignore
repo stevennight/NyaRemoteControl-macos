@@ -1,0 +1,7 @@
+target/
+.build/
+dist/
+release/
+*.xcodeproj/
+.DS_Store
+*.log

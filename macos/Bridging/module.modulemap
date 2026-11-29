@@ -1,0 +1,4 @@
+module CNyaMacCore {
+    header "include/nya_macos_core.h"
+    export *
+}

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+VERSION="$(tr -d '[:space:]' < VERSION)"
+APP_DIR="$ROOT/dist/NyaRemoteControl.app"
+
+echo "==> 1. Building common/web frontend..."
+(cd "$ROOT/../common/web" && npm run build)
+
+echo "==> 2. Building Rust core static library & host daemon..."
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p nya-macos-core -p nya-host-daemon
+
+echo "==> 3. Building Swift app & host agent..."
+swift build -c release
+
+BIN_DIR="$(swift build -c release --show-bin-path)"
+
+echo "==> 4. Assembling $APP_DIR ..."
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" \
+         "$APP_DIR/Contents/Helpers" \
+         "$APP_DIR/Contents/Resources/web" \
+         "$APP_DIR/Contents/Resources/Launchd" \
+         "$APP_DIR/Contents/Resources/CupsBackend"
+
+cp "$BIN_DIR/NyaRemoteControl" "$APP_DIR/Contents/MacOS/NyaRemoteControl"
+cp "$BIN_DIR/nya-host-agent" "$APP_DIR/Contents/Helpers/nya-host-agent"
+cp "$ROOT/target/release/nya-host-daemon" "$APP_DIR/Contents/Helpers/nya-host-daemon"
+cp -R "$ROOT/../common/web/dist/"* "$APP_DIR/Contents/Resources/web/"
+cp "$ROOT/macos/Launchd/"*.plist "$APP_DIR/Contents/Resources/Launchd/"
+cp "$ROOT/macos/CupsBackend/nyaremote-pdf" "$APP_DIR/Contents/Resources/CupsBackend/"
+chmod +x "$APP_DIR/Contents/Resources/CupsBackend/nyaremote-pdf"
+
+cat > "$APP_DIR/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>NyaRemoteControl</string>
+    <key>CFBundleDisplayName</key>
+    <string>NyaRemoteControl</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.nyaremote.client</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleExecutable</key>
+    <string>NyaRemoteControl</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.nyaremote.pair</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>nyaremote</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>将本机麦克风声音传送到远程被控电脑</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>允许远程控制端查看此 Mac 的屏幕画面与系统声音</string>
+</dict>
+</plist>
+EOF
+
+echo "==> 5. Ad-hoc codesigning bundle..."
+codesign --force --deep --sign - "$APP_DIR"
+
+echo "==> Done: $APP_DIR"

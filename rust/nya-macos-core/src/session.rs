@@ -1,0 +1,305 @@
+//! One remote control session, owned by Swift through an opaque C FFI handle.
+//! Runs its QUIC/TCP network tasks on a dedicated Tokio runtime while Swift
+//! threads pull video frames, audio datagrams and JSON events and push input.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
+use nya_proto::frame::VideoFrameHeader;
+use nya_proto::pb::{self, control_msg::Msg};
+use nya_transport::Identity;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::config::SharedFolder;
+use crate::gate::{Admit, MultiSlotGate};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StartConfig {
+    pub address: String,
+    pub addresses: Vec<String>,
+    pub client_name: String,
+    pub fingerprint: String,
+    pub pairing_code: String,
+    pub mode: String,
+    pub bitrate_kbps: u32,
+    pub max_fps: u32,
+    pub codec: String,
+    pub chroma: String,
+    pub audio: bool,
+    pub clipboard: bool,
+    pub hdr: bool,
+    pub multi_window: bool,
+    pub transport: String,
+    pub video_transport: String,
+    pub shared_folders: Vec<SharedFolder>,
+    pub has_hevc: bool,
+    pub has_av1: bool,
+    pub has_444: bool,
+    pub has_10bit: bool,
+}
+
+impl Default for StartConfig {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            addresses: Vec::new(),
+            client_name: crate::config::computer_name(),
+            fingerprint: String::new(),
+            pairing_code: String::new(),
+            mode: "office".into(),
+            bitrate_kbps: 0,
+            max_fps: 60,
+            codec: "auto".into(),
+            chroma: "auto".into(),
+            audio: true,
+            clipboard: true,
+            hdr: true,
+            multi_window: false,
+            transport: "auto".into(),
+            video_transport: "auto".into(),
+            shared_folders: Vec::new(),
+            has_hevc: true,
+            has_av1: false,
+            has_444: true,
+            has_10bit: true,
+        }
+    }
+}
+
+pub enum NetCmd {
+    Input(pb::InputMsg),
+    Control(pb::ControlMsg),
+    Mic(Vec<u8>),
+    SendImage(Vec<u8>),
+    SendFiles(Vec<PathBuf>),
+    OfferFiles(Vec<PathBuf>),
+    RequestFiles { transfer_id: u64, for_paste: bool },
+    SetShares(nya_transport::folders::Shares),
+    CancelTransfer(u64),
+    Quit,
+}
+
+pub fn ctl(m: Msg) -> pb::ControlMsg {
+    pb::ControlMsg { msg: Some(m) }
+}
+
+pub struct VideoOut {
+    pub slot: u32,
+    pub hdr: bool,
+    pub header: VideoFrameHeader,
+    pub buf: Vec<u8>,
+    pub offset: usize,
+}
+
+impl VideoOut {
+    pub fn payload(&self) -> &[u8] {
+        &self.buf[self.offset..]
+    }
+}
+
+const VIDEO_QUEUE: usize = 24;
+const AUDIO_QUEUE: usize = 64;
+
+pub struct Shared {
+    events: Sender<Value>,
+    video: Sender<VideoOut>,
+    audio: Sender<Vec<u8>>,
+    gate: Mutex<MultiSlotGate>,
+    slot_hdr: Mutex<HashMap<u32, bool>>,
+    pub cmds: mpsc::UnboundedSender<NetCmd>,
+    pair_reply: Mutex<Option<std::sync::mpsc::Sender<Option<String>>>>,
+    verify_reply: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
+    pub shares: Mutex<Arc<nya_transport::folders::Shares>>,
+}
+
+impl Shared {
+    pub fn emit(&self, ev: Value) {
+        let _ = self.events.send(ev);
+    }
+
+    pub fn control(&self, m: Msg) {
+        let _ = self.cmds.send(NetCmd::Control(ctl(m)));
+    }
+
+    pub fn set_slot_hdr(&self, slot: u32, hdr: bool) {
+        self.slot_hdr.lock().unwrap().insert(slot, hdr);
+    }
+
+    pub fn deliver_video(&self, slot: u32, stream_id: u64, buf: Vec<u8>) {
+        let (header, offset) = match VideoFrameHeader::parse(&buf) {
+            Ok((h, payload)) => (h, buf.len() - payload.len()),
+            Err(e) => {
+                tracing::warn!("bad video frame: {e}");
+                return;
+            }
+        };
+        let now = Instant::now();
+        let admit = self.gate.lock().unwrap().admit(slot, stream_id, &header, now);
+        match admit {
+            Admit::Pass => {
+                let hdr = self.slot_hdr.lock().unwrap().get(&slot).copied().unwrap_or(false);
+                if self.video.try_send(VideoOut { slot, hdr, header, buf, offset }).is_err() {
+                    if self.gate.lock().unwrap().lost(slot, now) {
+                        self.control(Msg::RequestKeyframe(pb::RequestKeyframe { slot }));
+                    }
+                }
+            }
+            Admit::Drop => {}
+            Admit::DropAndRequestKeyframe => {
+                self.control(Msg::RequestKeyframe(pb::RequestKeyframe { slot }));
+            }
+        }
+    }
+
+    pub fn deliver_audio(&self, pkt: Vec<u8>) {
+        let _ = self.audio.try_send(pkt);
+    }
+
+    pub async fn ask_pairing_code(&self, label: &str) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.pair_reply.lock().unwrap() = Some(tx);
+        self.emit(json!({ "type": "need_pairing_code", "label": label }));
+        tokio::task::spawn_blocking(move || rx.recv().ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub fn submit_pairing_code(&self, code: Option<String>) {
+        if let Some(tx) = self.pair_reply.lock().unwrap().take() {
+            let _ = tx.send(code);
+        }
+    }
+
+    pub async fn ask_verify_fingerprint(&self, label: &str, fp: &str) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.verify_reply.lock().unwrap() = Some(tx);
+        self.emit(json!({ "type": "verify_fingerprint", "label": label, "fingerprint": fp }));
+        tokio::task::spawn_blocking(move || rx.recv().unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub fn submit_verify(&self, accept: bool) {
+        if let Some(tx) = self.verify_reply.lock().unwrap().take() {
+            let _ = tx.send(accept);
+        }
+    }
+}
+
+pub enum Next<T> {
+    Item(T),
+    Timeout,
+    Closed,
+}
+
+pub struct Session {
+    pub shared: Arc<Shared>,
+    events_rx: Receiver<Value>,
+    video_rx: Receiver<VideoOut>,
+    audio_rx: Receiver<Vec<u8>>,
+    putback_video: Mutex<Option<VideoOut>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Session {
+    pub fn start(data_dir: &Path, cfg: StartConfig) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let identity = Identity::load_or_create(data_dir).context("loading client identity")?;
+
+        let (events_tx, events_rx) = unbounded();
+        let (video_tx, video_rx) = bounded(VIDEO_QUEUE);
+        let (audio_tx, audio_rx) = bounded(AUDIO_QUEUE);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let initial_shares = build_shares(&cfg.shared_folders);
+        let shared = Arc::new(Shared {
+            events: events_tx,
+            video: video_tx,
+            audio: audio_tx,
+            gate: Mutex::new(MultiSlotGate::default()),
+            slot_hdr: Mutex::new(HashMap::new()),
+            cmds: cmd_tx,
+            pair_reply: Mutex::new(None),
+            verify_reply: Mutex::new(None),
+            shares: Mutex::new(Arc::new(initial_shares)),
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .context("creating tokio runtime")?;
+
+        let net_shared = shared.clone();
+        let dir = data_dir.to_path_buf();
+        runtime.spawn(async move {
+            crate::net::run(dir, identity, cfg, net_shared, cmd_rx).await;
+        });
+
+        Ok(Self {
+            shared,
+            events_rx,
+            video_rx,
+            audio_rx,
+            putback_video: Mutex::new(None),
+            _runtime: runtime,
+        })
+    }
+
+    pub fn stop(&self) {
+        self.shared.submit_pairing_code(None);
+        self.shared.submit_verify(false);
+        let _ = self.shared.cmds.send(NetCmd::Quit);
+    }
+
+    pub fn poll_event(&self, timeout: Duration) -> Next<Value> {
+        match self.events_rx.recv_timeout(timeout) {
+            Ok(v) => Next::Item(v),
+            Err(RecvTimeoutError::Timeout) => Next::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Next::Closed,
+        }
+    }
+
+    pub fn next_video(&self, timeout: Duration) -> Next<VideoOut> {
+        if let Some(v) = self.putback_video.lock().unwrap().take() {
+            return Next::Item(v);
+        }
+        match self.video_rx.recv_timeout(timeout) {
+            Ok(v) => Next::Item(v),
+            Err(RecvTimeoutError::Timeout) => Next::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Next::Closed,
+        }
+    }
+
+    pub fn put_back_video(&self, v: VideoOut) {
+        *self.putback_video.lock().unwrap() = Some(v);
+    }
+
+    pub fn next_audio(&self, timeout: Duration) -> Next<Vec<u8>> {
+        match self.audio_rx.recv_timeout(timeout) {
+            Ok(a) => Next::Item(a),
+            Err(RecvTimeoutError::Timeout) => Next::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Next::Closed,
+        }
+    }
+}
+
+pub fn build_shares(folders: &[SharedFolder]) -> nya_transport::folders::Shares {
+    let entries = folders
+        .iter()
+        .map(|f| nya_transport::folders::Share {
+            name: f.name.clone(),
+            root: PathBuf::from(&f.path),
+            read_only: f.read_only,
+        })
+        .collect();
+    nya_transport::folders::Shares(entries)
+}

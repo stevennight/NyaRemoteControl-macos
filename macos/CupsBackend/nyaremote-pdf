@@ -1,0 +1,22 @@
+#!/bin/sh
+# CUPS backend for "打印到 NyaRemoteControl 客户端"
+# Install to /usr/libexec/cups/backend/nyaremote-pdf (chmod 0700, chown root:wheel)
+if [ $# -eq 0 ]; then
+    echo 'direct nyaremote-pdf "Unknown" "NyaRemoteControl Virtual PDF Printer"'
+    exit 0
+fi
+
+JOB_ID="$1"
+USER_NAME="$2"
+TITLE="$3"
+INPUT_FILE="$6"
+OUT_DIR="/Library/Application Support/NyaRemoteControl/print-spool"
+mkdir -p "$OUT_DIR"
+OUT_PDF="$OUT_DIR/job-${JOB_ID}.pdf"
+
+if [ -n "$INPUT_FILE" ] && [ -f "$INPUT_FILE" ]; then
+    cp "$INPUT_FILE" "$OUT_PDF"
+else
+    cat > "$OUT_PDF"
+fi
+exit 0

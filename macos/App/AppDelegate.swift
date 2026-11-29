@@ -1,0 +1,452 @@
+import AppKit
+import CNyaMacCore
+import NyaMacCore
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var appClient: NyaAppClient!
+    private var launcher: WebUiWindowController!
+    private var tray: TrayController!
+    private let hostDaemon = HostDaemonClient()
+
+    private var activeSession: NyaSessionClient?
+    private var displayWindows: [UInt32: RemoteDisplayWindowController] = [:]
+    private var decoders: [UInt32: VideoToolboxDecoder] = [:]
+    private var audioEngine: AudioEngine?
+    private var clipboard: ClipboardBridge?
+    private var gamepad: GamepadManager?
+    private var dataDir: String!
+    private var pendingInviteLink: String?
+    private var currentSessionTitle: String = ""
+    private var currentSwapCmdCtrl: Bool = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dirUrl = appSupport.appendingPathComponent("NyaRemoteControl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirUrl, withIntermediateDirectories: true)
+        self.dataDir = dirUrl.path
+
+        let caps = VideoToolboxDecoder.probeCapabilities()
+        self.appClient = NyaAppClient(dataDir: dataDir, decodeSummary: caps.summary)
+
+        let webRoot = resolveWebRoot()
+        self.launcher = WebUiWindowController(appClient: appClient, webRoot: webRoot)
+        self.launcher.onConnectRequest = { [weak self] addr, name in
+            self?.startSession(address: addr, name: name)
+        }
+        self.launcher.onCancelConnect = { [weak self] in
+            self?.stopSession()
+            self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+        }
+        self.launcher.onSubmitPairingCode = { [weak self] code in
+            self?.activeSession?.submitPairingCode(code ?? "")
+            if code == nil || code!.isEmpty {
+                self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+            } else {
+                self?.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": self?.currentSessionTitle ?? ""])
+            }
+        }
+        self.launcher.onAcceptFingerprint = { [weak self] ok in
+            self?.activeSession?.acceptFingerprint(ok)
+            if ok {
+                self?.launcher.emit(event: "connect", payload: ["phase": "connecting", "label": self?.currentSessionTitle ?? ""])
+            } else {
+                self?.launcher.emit(event: "connect", payload: ["phase": "idle"])
+            }
+        }
+        self.launcher.onInviteConfirm = { [weak self] ok in
+            guard let self else { return }
+            let link = self.pendingInviteLink
+            self.pendingInviteLink = nil
+            self.launcher.emit(event: "connect", payload: ["phase": "idle"])
+            if ok, let link {
+                self.startSession(address: link, name: nil)
+            }
+        }
+        self.launcher.onHostCommand = { [weak self] cmd, args, done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let self else { return }
+                if cmd == "snapshot" {
+                    done(.success(self.buildHostSnapshot()))
+                    return
+                }
+                let res = self.hostDaemon.send(cmd: cmd, args: args)
+                done(res)
+            }
+        }
+        self.launcher.showWindow(nil)
+
+        self.tray = TrayController(
+            onShow: { [weak self] in
+                self?.launcher.showWindow(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            },
+            onQuit: { [weak self] in
+                self?.stopSession()
+                self?.launcher.closeToTray = false
+                NSApp.terminate(nil)
+            }
+        )
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "nyaremote" {
+            if let invJson = NyaAppClient.parseInvite(url.absoluteString),
+               let data = invJson.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                pendingInviteLink = url.absoluteString
+                launcher.showWindow(nil)
+                launcher.emit(event: "connect", payload: [
+                    "phase": "invite",
+                    "label": obj["name"] as? String ?? "远程电脑",
+                    "addresses": obj["addresses"] as? [String] ?? [],
+                ])
+            }
+        }
+    }
+
+    private func buildHostSnapshot() -> [String: Any] {
+        let computer = Host.current().localizedName ?? "Mac"
+        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/NyaRemoteControl").path
+        let defaultCfg: [String: Any] = [
+            "port": 47100,
+            "bind": "::",
+            "name": "",
+            "encoder": "videotoolbox",
+            "office_bitrate_kbps": 0,
+            "game_bitrate_kbps": 0,
+            "max_fps": 120,
+            "audio": true,
+            "log_level": "info",
+            "check_updates": true,
+            "public_address": "",
+        ]
+        if case .success(let val) = hostDaemon.send(cmd: "status"),
+           let dict = val as? [String: Any] {
+            return [
+                "elevated": true,
+                "computer": computer,
+                "version": "0.1.0",
+                "svc": "running",
+                "live": true,
+                "points_here": true,
+                "status": [
+                    "server_version": dict["server_version"] as? String ?? "0.1.0",
+                    "listen": dict["listen"] as? String ?? "",
+                    "listen_error": "",
+                    "host": NSNull(),
+                    "session": NSNull(),
+                    "viewers": [],
+                    "recent": [],
+                ],
+                "code": dict["pairing_code"] as? String ?? "",
+                "fingerprint": dict["fingerprint"] as? String ?? "",
+                "invite": NSNull(),
+                "config": dict["config"] ?? defaultCfg,
+                "encoders": ["videotoolbox", "software"],
+                "clients": dict["clients"] ?? [],
+                "load_error": NSNull(),
+                "busy": NSNull(),
+                "log_dir": logDir,
+            ]
+        }
+        return [
+            "elevated": true,
+            "computer": computer,
+            "version": "0.1.0",
+            "svc": "not_installed",
+            "live": false,
+            "points_here": NSNull(),
+            "status": NSNull(),
+            "code": "",
+            "fingerprint": "",
+            "invite": NSNull(),
+            "config": defaultCfg,
+            "encoders": ["videotoolbox", "software"],
+            "clients": [],
+            "load_error": NSNull(),
+            "busy": NSNull(),
+            "log_dir": logDir,
+        ]
+    }
+
+    private func resolveWebRoot() -> URL {
+        if let res = Bundle.main.resourceURL?.appendingPathComponent("web"),
+           FileManager.default.fileExists(atPath: res.appendingPathComponent("client.html").path) {
+            return res
+        }
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        return cwd.appendingPathComponent("../common/web/dist").standardizedFileURL
+    }
+
+    private func startSession(address: String, name: String?) {
+        stopSession()
+        let caps = VideoToolboxDecoder.probeCapabilities()
+
+        // Support pasting a `nyaremote://pair?...` invite link directly into the address box.
+        var targetAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetAddrs: [String] = []
+        var pairingCode = ""
+        var fingerprint = ""
+        var displayName = name ?? targetAddr
+
+        if let invJson = NyaAppClient.parseInvite(targetAddr),
+           let data = invJson.data(using: .utf8),
+           let inv = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            targetAddrs = inv["addresses"] as? [String] ?? []
+            targetAddr = targetAddrs.first ?? targetAddr
+            pairingCode = inv["code"] as? String ?? ""
+            fingerprint = inv["fingerprint"] as? String ?? ""
+            if let invName = inv["name"] as? String, !invName.isEmpty {
+                displayName = invName
+            }
+        }
+
+        let effRaw = appClient.call(cmd: "effective_settings", argsJson: "{\"address\":\"\(targetAddr)\"}")
+        var swapCmdCtrl = false
+        var wantHdrSetting = true
+        var clientName = Host.current().localizedName ?? "Mac"
+        if let d = effRaw.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let data = root["data"] as? [String: Any] {
+            if fingerprint.isEmpty {
+                fingerprint = data["fingerprint"] as? String ?? ""
+            }
+            clientName = data["client_name"] as? String ?? clientName
+            if let settings = data["settings"] as? [String: Any] {
+                swapCmdCtrl = settings["swap_cmd_ctrl"] as? Bool ?? false
+                wantHdrSetting = settings["hdr"] as? Bool ?? true
+            }
+        }
+
+        self.currentSessionTitle = displayName
+        self.currentSwapCmdCtrl = swapCmdCtrl
+        launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
+
+        // Only request HDR10 passthrough on true reference HDR/XDR displays;
+        // standard MacBook Air LCDs have reference EDR == 1.0 and look best with host HDR->SDR.
+        let screenSupportsHdr = (NSScreen.main?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        let enableHdr = wantHdrSetting && screenSupportsHdr
+        let cfgObj: [String: Any] = [
+            "address": targetAddr,
+            "addresses": targetAddrs,
+            "client_name": clientName,
+            "fingerprint": fingerprint,
+            "pairing_code": pairingCode,
+            "hdr": enableHdr,
+            "has_hevc": caps.hevc,
+            "has_av1": caps.av1,
+            "has_444": caps.yuv444,
+            "has_10bit": caps.tenBit && enableHdr,
+        ]
+        guard let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
+              let cfgJson = String(data: cfgData, encoding: .utf8) else { return }
+
+        do {
+            let session = try NyaSessionClient(dataDir: dataDir, configJson: cfgJson)
+            self.activeSession = session
+            let audio = AudioEngine()
+            audio.startPlayback()
+            self.audioEngine = audio
+
+            let clip = ClipboardBridge(session: session)
+            clip.start()
+            self.clipboard = clip
+
+            let gp = GamepadManager(session: session)
+            gp.start()
+            self.gamepad = gp
+
+            startSessionLoops(session: session, address: targetAddr, swapCmdCtrl: swapCmdCtrl)
+        } catch {
+            launcher.emit(event: "connect", payload: ["phase": "idle"])
+            launcher.emit(event: "notice", payload: ["kind": "error", "text": error.localizedDescription])
+        }
+    }
+
+    private func openDisplayWindow(slot: UInt32, title: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
+        let win = RemoteDisplayWindowController(slot: slot, hostTitle: title, session: session, swapCmdCtrl: swapCmdCtrl)
+        win.onDisconnect = { [weak self] in self?.stopSession() }
+        let dec = VideoToolboxDecoder()
+        var loggedFirstDecode = false
+        dec.onError = { msg in
+            NSLog("[NyaVideo slot=%u] decode error: %@", slot, msg)
+        }
+        dec.onFrameDecoded = { [weak win] pb, hdr in
+            if !loggedFirstDecode {
+                loggedFirstDecode = true
+                NSLog("[NyaVideo slot=%u] first frame decoded: %dx%d hdr=%d", slot, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), hdr ? 1 : 0)
+            }
+            win?.videoView.present(pixelBuffer: pb, hdr: hdr)
+        }
+        displayWindows[slot] = win
+        decoders[slot] = dec
+        win.showWindow(nil)
+        win.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // Request a fresh keyframe once the decoder & window are ready.
+        session.requestKeyframe(slot: slot)
+    }
+
+    private func startSessionLoops(session: NyaSessionClient, address: String, swapCmdCtrl: Bool) {
+        // Event poll loop: stay alive as long as this session is the active session.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            while true {
+                guard let self, self.activeSession === session else { break }
+                guard let evJson = session.pollEvent(timeoutMs: 100) else { continue }
+                guard let data = evJson.data(using: .utf8),
+                      let ev = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let type = ev["type"] as? String else { continue }
+                DispatchQueue.main.async {
+                    guard self.activeSession === session else { return }
+                    self.handleSessionEvent(type: type, ev: ev, session: session, address: address, swapCmdCtrl: swapCmdCtrl)
+                }
+            }
+        }
+
+        // Video pull loop
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            var buf = Data(count: 2 * 1024 * 1024)
+            var meta = NyaVideoFrameMeta()
+            while true {
+                let rc = session.nextVideo(into: &buf, meta: &meta, timeoutMs: 50)
+                if rc == -1 { break }
+                if rc == 0 { continue }
+                if rc == -2 {
+                    buf = Data(count: Int(meta.length) + 4096)
+                    continue
+                }
+                let payload = buf.prefix(Int(rc))
+                if let dec = self?.decoders[meta.slot] {
+                    dec.decode(payload: Data(payload), codec: meta.codec, chroma: meta.chroma, hdr: meta.hdr)
+                }
+            }
+        }
+
+        // Audio pull loop
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            var buf = Data(count: 4096)
+            while true {
+                let rc = session.nextAudio(into: &buf, timeoutMs: 25)
+                if rc == -1 { break }
+                if rc > 0 {
+                    self?.audioEngine?.enqueueDatagram(Data(buf.prefix(Int(rc))))
+                }
+            }
+        }
+    }
+
+    private func handleSessionEvent(type: String, ev: [String: Any], session: NyaSessionClient, address: String, swapCmdCtrl: Bool) {
+        switch type {
+        case "connected":
+            let actualAddr = ev["address"] as? String ?? address
+            let serverName = ev["server_name"] as? String ?? actualAddr
+            let fp = ev["fingerprint"] as? String ?? ""
+            let reqObj: [String: Any] = ["address": actualAddr, "server_name": serverName, "fingerprint": fp]
+            if let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
+               let reqJson = String(data: reqData, encoding: .utf8) {
+                let rawState = appClient.call(cmd: "record_connected", argsJson: reqJson)
+                if let sd = rawState.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+                   let stateObj = parsed["data"] {
+                    launcher.emit(event: "state", payload: stateObj)
+                }
+            }
+            launcher.emit(event: "connect", payload: ["phase": "idle"])
+            if displayWindows[0] == nil {
+                openDisplayWindow(slot: 0, title: serverName, session: session, swapCmdCtrl: swapCmdCtrl)
+            }
+        case "need_pairing_code":
+            let label = ev["label"] as? String ?? address
+            launcher.emit(event: "connect", payload: ["phase": "pairing", "label": label])
+        case "verify_fingerprint":
+            let label = ev["label"] as? String ?? address
+            let fp = ev["fingerprint"] as? String ?? ""
+            launcher.emit(event: "connect", payload: ["phase": "verify", "label": label, "fingerprint": fp])
+        case "stream_started":
+            let slot = UInt32(ev["slot"] as? Int ?? 0)
+            if displayWindows[slot] == nil {
+                openDisplayWindow(slot: slot, title: currentSessionTitle.isEmpty ? address : currentSessionTitle, session: session, swapCmdCtrl: swapCmdCtrl)
+            }
+        case "clipboard_text":
+            if let text = ev["text"] as? String { clipboard?.applyRemoteText(text) }
+        case "server_stats":
+            let slot = UInt32(ev["slot"] as? Int ?? 0)
+            let fps = ev["fps"] as? Int ?? 0
+            let kbps = ev["bitrate_kbps"] as? Int ?? 0
+            let rtt = ev["path_rtt_ms"] as? Double ?? 0
+            displayWindows[slot]?.updateStats(fps: fps, bitrateKbps: kbps, rttMs: rtt)
+        case "disconnected":
+            launcher.emit(event: "connect", payload: ["phase": "idle"])
+            if let reason = ev["reason"] as? String, !reason.isEmpty {
+                launcher.emit(event: "notice", payload: ["kind": "error", "text": reason])
+            }
+            stopSession()
+        default:
+            break
+        }
+    }
+
+    private var isStoppingSession = false
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "NyaRemoteControl")
+        appMenu.addItem(withTitle: "隐藏 NyaRemoteControl", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 NyaRemoteControl", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit menu (required for Cmd+C/V/X/A/Z in WKWebView & NSTextField)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // Window menu
+        let winMenuItem = NSMenuItem()
+        let winMenu = NSMenu(title: "窗口")
+        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenuItem.submenu = winMenu
+        mainMenu.addItem(winMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func stopSession() {
+        guard !isStoppingSession else { return }
+        isStoppingSession = true
+        defer { isStoppingSession = false }
+
+        clipboard?.stop(); clipboard = nil
+        gamepad?.stop(); gamepad = nil
+        audioEngine?.stop(); audioEngine = nil
+        activeSession?.stop(); activeSession = nil
+
+        let currentDecoders = decoders
+        decoders.removeAll()
+        for (_, d) in currentDecoders { d.invalidate() }
+
+        let currentWindows = displayWindows
+        displayWindows.removeAll()
+        for (_, w) in currentWindows {
+            w.onDisconnect = nil
+            w.close()
+        }
+    }
+}

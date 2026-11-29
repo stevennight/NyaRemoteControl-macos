@@ -1,0 +1,213 @@
+use std::time::Duration;
+
+use nya_macos_core::config::ClientConfig;
+use nya_macos_core::launcher::AppController;
+use nya_macos_core::session::{Next, Session, StartConfig};
+use nya_proto::frame::{frame_flags, stream_type, VideoFrameHeader};
+use nya_proto::framing::{expect_msg, read_msg, write_msg, write_varint};
+use nya_proto::pb::{self, control_msg::Msg, Feature};
+use nya_proto::{MAX_MESSAGE_LEN, PROTO_MAJOR, PROTO_MINOR};
+use nya_transport::endpoint::server_endpoint;
+use nya_transport::identity::{peer_fingerprint, Identity};
+use nya_transport::pairing::{self, PairingKey, Transcript};
+use serde_json::json;
+
+#[test]
+fn launcher_config_and_swap_cmd_ctrl_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("nya-mac-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = AppController::new(dir.clone(), "Apple VideoToolbox (HEVC/H264)".into());
+
+    let state = app.call("state", json!(null)).unwrap();
+    assert_eq!(state["platform"], "macos");
+    assert_eq!(state["defaults"]["swap_cmd_ctrl"], false);
+
+    let state = app
+        .call("add_host", json!({ "address": "100.64.0.2", "name": "Home PC" }))
+        .unwrap();
+    assert_eq!(state["hosts"].as_array().unwrap().len(), 1);
+
+    let mut defaults = state["defaults"].clone();
+    defaults["swap_cmd_ctrl"] = json!(true);
+    let state = app
+        .call(
+            "save_defaults",
+            json!({ "defaults": defaults, "address": "100.64.0.2" }),
+        )
+        .unwrap();
+    assert_eq!(state["hosts"][0]["settings"]["swap_cmd_ctrl"], true);
+
+    let reloaded = ClientConfig::load(&dir).unwrap();
+    assert_eq!(reloaded.hosts.len(), 1);
+    assert_eq!(reloaded.hosts[0].settings.as_ref().unwrap().swap_cmd_ctrl, true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quic_loopback_pairing_video_and_clipboard() {
+    let dir = std::env::temp_dir().join(format!("nya-mac-loopback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_id = Identity::generate().unwrap();
+    let pairing_key = PairingKey::generate();
+    let code = pairing_key.to_code();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let server_fp = server_id.fingerprint();
+        let h = tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let client_fp = peer_fingerprint(&conn).unwrap();
+            let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.unwrap();
+            let hello: pb::Hello = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            assert_eq!(hello.proto_major, PROTO_MAJOR);
+
+            let welcome = pb::Welcome {
+                proto_major: PROTO_MAJOR,
+                proto_minor: PROTO_MINOR,
+                server_name: "TestWinHost".into(),
+                server_version: "0.7.0".into(),
+                features: vec![
+                    Feature::MultiStream as u32,
+                    Feature::ClipboardText as u32,
+                    Feature::Hdr as u32,
+                ],
+                needs_pairing: true,
+            };
+            write_msg(
+                &mut ctl_tx,
+                &pb::HelloReply {
+                    reply: Some(pb::hello_reply::Reply::Welcome(welcome)),
+                },
+            )
+            .await
+            .unwrap();
+
+            let server_nonce = pairing::nonce();
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthChallenge(pb::AuthChallenge {
+                        server_nonce: server_nonce.to_vec(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            let resp: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            let auth = match resp.msg {
+                Some(Msg::AuthResponse(r)) => r,
+                _ => panic!("expected AuthResponse"),
+            };
+            let transcript = Transcript {
+                server_nonce: &server_nonce,
+                client_nonce: &auth.client_nonce,
+                server_fp,
+                client_fp,
+            };
+            assert!(transcript.verify_client(&pairing_key, &auth.mac));
+            let server_mac = transcript.server_mac(&pairing_key);
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthResult(pb::AuthResult {
+                        ok: true,
+                        message: String::new(),
+                        server_mac,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Read ClientCaps
+            let caps: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            assert!(matches!(caps.msg, Some(Msg::ClientCaps(_))));
+
+            // Send one keyframe on slot 0
+            let mut vtx = conn.open_uni().await.unwrap();
+            write_varint(&mut vtx, stream_type::VIDEO).await.unwrap();
+            write_varint(&mut vtx, 1).await.unwrap(); // stream_id
+            write_varint(&mut vtx, 0).await.unwrap(); // slot
+            let hdr = VideoFrameHeader {
+                flags: frame_flags::KEYFRAME,
+                frame_id: 1,
+                capture_ts_us: 123456,
+                width: 1920,
+                height: 1080,
+                codec: pb::Codec::Hevc as u8,
+                chroma: pb::Chroma::Yuv444 as u8,
+            };
+            let mut frame_bytes = Vec::new();
+            hdr.write(&mut frame_bytes);
+            frame_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x40, 0x01]);
+            let len = (frame_bytes.len() as u32).to_le_bytes();
+            vtx.write_all(&len).await.unwrap();
+            vtx.write_all(&frame_bytes).await.unwrap();
+
+            // Send clipboard text
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::ClipboardText(pb::ClipboardText {
+                        text: "hello from host".into(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Wait for Bye or drop
+            let _ = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await;
+        });
+        (addr, h)
+    });
+
+    let cfg = StartConfig {
+        address: addr.to_string(),
+        pairing_code: code,
+        ..Default::default()
+    };
+    let session = Session::start(&dir, cfg).unwrap();
+
+    // Expect connected + clipboard_text events
+    let mut got_connected = false;
+    let mut got_clip = false;
+    for _ in 0..10 {
+        if let Next::Item(ev) = session.poll_event(Duration::from_secs(2)) {
+            if ev["type"] == "connected" {
+                assert_eq!(ev["server_name"], "TestWinHost");
+                got_connected = true;
+            }
+            if ev["type"] == "clipboard_text" {
+                assert_eq!(ev["text"], "hello from host");
+                got_clip = true;
+            }
+            if got_connected && got_clip {
+                break;
+            }
+        }
+    }
+    assert!(got_connected, "did not receive connected event");
+    assert!(got_clip, "did not receive clipboard_text event");
+
+    // Expect keyframe
+    match session.next_video(Duration::from_secs(2)) {
+        Next::Item(v) => {
+            assert_eq!(v.slot, 0);
+            assert_eq!(v.header.width, 1920);
+            assert_eq!(v.header.height, 1080);
+            assert_eq!(v.payload(), &[0x00, 0x00, 0x00, 0x01, 0x40, 0x01]);
+        }
+        _ => panic!("expected video keyframe"),
+    }
+
+    session.stop();
+    let _ = rt.block_on(server_handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
