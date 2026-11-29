@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launcher: WebUiWindowController!
     private var tray: TrayController!
     private let hostDaemon = HostDaemonClient()
+    private lazy var hostService = HostServiceManager(daemonClient: hostDaemon)
 
     private var activeSession: NyaSessionClient?
     private var displayWindows: [UInt32: RemoteDisplayWindowController] = [:]
@@ -72,8 +73,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     done(.success(self.buildHostSnapshot()))
                     return
                 }
-                let res = self.hostDaemon.send(cmd: cmd, args: args)
+                let res = self.hostService.handle(cmd: cmd, args: args)
                 done(res)
+                if case .success = res {
+                    self.launcher.emit(event: "host:snapshot", payload: self.buildHostSnapshot())
+                }
             }
         }
         self.launcher.showWindow(nil)
@@ -85,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onQuit: { [weak self] in
                 self?.stopSession()
+                self?.hostService.stopLocalHostProcesses()
                 self?.launcher.closeToTray = false
                 NSApp.terminate(nil)
             }

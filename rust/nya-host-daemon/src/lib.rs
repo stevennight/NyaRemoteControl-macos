@@ -433,7 +433,7 @@ async fn handle_quic_client(
     }
 
     // Record active client and send SessionInfo.
-    let (displays, mut video_rx, mut audio_rx) = {
+    let (displays, video_rx, mut audio_rx) = {
         let mut st = state.lock().await;
         st.active_client = Some(ActiveClient {
             name: hello.client_name.clone(),

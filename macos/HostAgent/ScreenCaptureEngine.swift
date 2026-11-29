@@ -58,7 +58,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             onVideoBuffer?(pb, pts)
         case .audio:
             onAudioBuffer?(sampleBuffer)
-        @unknown default:
+        default:
             break
         }
     }
