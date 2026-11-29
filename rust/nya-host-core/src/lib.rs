@@ -9,6 +9,17 @@ pub const CONTROL_SOCKET_PATH: &str = "/var/run/nyaremote-control.sock";
 pub const AGENT_SOCKET_PATH: &str = "/var/run/nyaremote-agent.sock";
 pub const SYSTEM_DATA_DIR: &str = "/Library/Application Support/NyaRemoteControl";
 
+/// Binary packet tags on `AGENT_SOCKET_PATH`: `[u8 tag][u32 LE len][payload]`.
+pub mod agent_tag {
+    pub const VIDEO_FRAME: u8 = 1;
+    pub const AUDIO_OPUS: u8 = 2;
+    pub const DISPLAY_INFO_JSON: u8 = 3;
+    pub const START_CAPTURE: u8 = 10;
+    pub const STOP_CAPTURE: u8 = 11;
+    pub const FORCE_KEYFRAME: u8 = 12;
+    pub const INPUT_JSON: u8 = 13;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
