@@ -15,6 +15,8 @@ final class MetalVideoView: MTKView {
     private var pipelineNV12HdrToSdr: MTLRenderPipelineState?
     private var latestBuffer: CVPixelBuffer?
     private var latestIsHdr: Bool = false
+    private(set) var videoWidth: Int = 1920
+    private(set) var videoHeight: Int = 1080
     private let bufferLock = NSLock()
 
     private static let shaderSource = """
@@ -141,11 +143,30 @@ final class MetalVideoView: MTKView {
         bufferLock.lock()
         latestBuffer = pixelBuffer
         latestIsHdr = hdr
+        videoWidth = max(1, CVPixelBufferGetWidth(pixelBuffer))
+        videoHeight = max(1, CVPixelBufferGetHeight(pixelBuffer))
         bufferLock.unlock()
 
         DispatchQueue.main.async { [weak self] in
             self?.configureEdrIfNeeded(hdr: hdr)
             self?.draw()
+        }
+    }
+
+    /// Letterboxed video rect inside `bounds` (AppKit bottom-left coordinates)
+    /// so mouse coordinates map accurately to the remote desktop.
+    func videoRectInBounds() -> NSRect {
+        let bw = bounds.width
+        let bh = bounds.height
+        guard bw > 0, bh > 0, videoWidth > 0, videoHeight > 0 else { return bounds }
+        let srcAspect = CGFloat(videoWidth) / CGFloat(videoHeight)
+        let dstAspect = bw / bh
+        if dstAspect > srcAspect {
+            let w = bh * srcAspect
+            return NSRect(x: (bw - w) * 0.5, y: 0, width: w, height: bh)
+        } else {
+            let h = bw / srcAspect
+            return NSRect(x: 0, y: (bh - h) * 0.5, width: bw, height: h)
         }
     }
 
@@ -175,8 +196,26 @@ final class MetalVideoView: MTKView {
               let queue = commandQueue,
               let drawable = currentDrawable,
               let passDesc = currentRenderPassDescriptor,
-              let cmdBuf = queue.makeCommandBuffer(),
-              let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+              let cmdBuf = queue.makeCommandBuffer() else { return }
+
+        passDesc.colorAttachments[0].loadAction = .clear
+        passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+        // Aspect-ratio preserving viewport (letterbox)
+        let dw = Double(drawable.texture.width)
+        let dh = Double(drawable.texture.height)
+        let srcAspect = Double(max(1, CVPixelBufferGetWidth(pixelBuffer))) / Double(max(1, CVPixelBufferGetHeight(pixelBuffer)))
+        let dstAspect = dw / max(1.0, dh)
+        let vp: MTLViewport
+        if dstAspect > srcAspect {
+            let w = dh * srcAspect
+            vp = MTLViewport(originX: (dw - w) * 0.5, originY: 0, width: w, height: dh, znear: 0, zfar: 1)
+        } else {
+            let h = dw / srcAspect
+            vp = MTLViewport(originX: 0, originY: (dh - h) * 0.5, width: dw, height: h, znear: 0, zfar: 1)
+        }
+        enc.setViewport(vp)
 
         let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
         let isEdrActive = (self.layer as? CAMetalLayer)?.wantsExtendedDynamicRangeContent ?? false

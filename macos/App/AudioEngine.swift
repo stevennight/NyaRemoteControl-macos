@@ -9,8 +9,10 @@ final class AudioEngine {
     private let playerNode = AVAudioPlayerNode()
     private let pcmFormat: AVAudioFormat
     private var opusDecoder: AVAudioConverter?
+    private var opusEncoder: AVAudioConverter?
     private var opusFormat: AVAudioFormat?
     private var isPlaying = false
+    private var micActive = false
 
     init() {
         self.pcmFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
@@ -28,6 +30,7 @@ final class AudioEngine {
         if let opusFmt = AVAudioFormat(streamDescription: &asbd) {
             self.opusFormat = opusFmt
             self.opusDecoder = AVAudioConverter(from: opusFmt, to: pcmFormat)
+            self.opusEncoder = AVAudioConverter(from: pcmFormat, to: opusFmt)
         }
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
@@ -45,11 +48,51 @@ final class AudioEngine {
     }
 
     func stop() {
+        stopMicrophone()
         if isPlaying {
             playerNode.stop()
             engine.stop()
             isPlaying = false
         }
+    }
+
+    func startMicrophone(onOpusPacket: @escaping (Data, UInt64) -> Void) {
+        guard !micActive, let opusFmt = opusFormat else { return }
+        let inputNode = engine.inputNode
+        let hwFmt = inputNode.outputFormat(forBus: 0)
+        guard hwFmt.sampleRate > 0, hwFmt.channelCount > 0,
+              let toOpus = AVAudioConverter(from: hwFmt, to: opusFmt) else { return }
+        self.opusEncoder = toOpus
+        inputNode.installTap(onBus: 0, bufferSize: 960, format: hwFmt) { [weak self] buffer, _ in
+            guard let self, let enc = self.opusEncoder, let fmt = self.opusFormat else { return }
+            let compressed = AVAudioCompressedBuffer(format: fmt, packetCapacity: 1, maximumPacketSize: 1275)
+            var delivered = false
+            var err: NSError?
+            enc.convert(to: compressed, error: &err) { _, outStatus in
+                if delivered {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                delivered = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+            if err == nil && compressed.byteLength > 0 {
+                let data = Data(bytes: compressed.data, count: Int(compressed.byteLength))
+                let tsUs = UInt64(Date().timeIntervalSince1970 * 1_000_000)
+                onOpusPacket(data, tsUs)
+            }
+        }
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        micActive = true
+    }
+
+    func stopMicrophone() {
+        guard micActive else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        micActive = false
     }
 
     /// Decode a raw `nya` audio datagram (`u8 type | u32 seq | u64 ts_us | Opus`) and schedule PCM playback.

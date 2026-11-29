@@ -2,11 +2,19 @@ import AppKit
 import CoreVideo
 import NyaMacCore
 
+struct RemoteDisplayItem {
+    let id: UInt32
+    let name: String
+    let width: Int
+    let height: Int
+    let primary: Bool
+}
+
 /// One remote display window (one per active display `slot`), hosting:
-/// - `MetalVideoView` for zero-copy HDR/SDR rendering
-/// - Hoverable floating top toolbar (mode, relative mouse, keyboard capture, fullscreen, disconnect)
-/// - Drag-and-drop file upload to the remote host
-/// - Keyboard & mouse event forwarding
+/// - `MetalVideoView` for zero-copy aspect-ratio-preserving HDR/SDR rendering
+/// - Floating top toolbar (display switcher, mode, relative mouse, mic, send file, Ctrl+Alt+Del, fullscreen, disconnect)
+/// - Remote cursor shape rendering (`NSCursor`)
+/// - `Ctrl+Option+Shift+...` session hotkeys & drag-and-drop file upload
 final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate {
     let slot: UInt32
     let videoView: MetalVideoView
@@ -14,8 +22,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
     private let toolbarPanel: NSVisualEffectView
     private let titleLabel: NSTextField
     private let statsLabel: NSTextField
+    private let displayPopup: NSPopUpButton
+    private let micButton: NSButton
+    private var displays: [RemoteDisplayItem] = []
+    private var cursorCache: [UInt32: NSCursor] = [:]
     var swapCmdCtrl: Bool = false
     var relativeMouse: Bool = false
+    var micEnabled: Bool = false
+    var onMicToggle: ((Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
     init(slot: UInt32, hostTitle: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
@@ -43,7 +57,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         root.addSubview(self.videoView)
 
         // Floating pill toolbar at top center
-        self.toolbarPanel = NSVisualEffectView(frame: NSRect(x: 340, y: 716, width: 600, height: 36))
+        self.toolbarPanel = NSVisualEffectView(frame: NSRect(x: 200, y: 716, width: 880, height: 36))
         self.toolbarPanel.material = .hudWindow
         self.toolbarPanel.blendingMode = .withinWindow
         self.toolbarPanel.wantsLayer = true
@@ -58,39 +72,60 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         self.statsLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         self.statsLabel.textColor = .secondaryLabelColor
 
+        self.displayPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        self.displayPopup.controlSize = .small
+        self.displayPopup.addItem(withTitle: "主显示器")
+
+        self.micButton = NSButton(title: "麦克风", target: nil, action: nil)
+        self.micButton.bezelStyle = .rounded
+        self.micButton.controlSize = .small
+
         super.init(window: win)
         win.delegate = self
+
+        self.displayPopup.target = self
+        self.displayPopup.action = #selector(displaySelected)
+        self.micButton.target = self
+        self.micButton.action = #selector(toggleMic)
 
         let stack = NSStackView(views: [
             titleLabel,
             statsLabel,
+            displayPopup,
             makeToolbarButton("办公/游戏", action: #selector(toggleMode)),
             makeToolbarButton("相对鼠标", action: #selector(toggleRelativeMouse)),
+            micButton,
+            makeToolbarButton("发文件", action: #selector(pickAndSendFiles)),
             makeToolbarButton("Ctrl+Alt+Del", action: #selector(sendSas)),
             makeToolbarButton("全屏", action: #selector(toggleFullscreen)),
             makeToolbarButton("断开", action: #selector(disconnectClicked)),
         ])
         stack.orientation = .horizontal
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 12)
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         stack.frame = toolbarPanel.bounds
         stack.autoresizingMask = [.width, .height]
         toolbarPanel.addSubview(stack)
         root.addSubview(toolbarPanel)
 
+        root.onHotkey = { [weak self] keyCode in
+            self?.handleSessionHotkey(keyCode) ?? false
+        }
         root.onKeyEvent = { [weak self] keyCode, down in
             guard let self else { return }
             if let sc = KeyMap.macToScancode(keyCode, swapCmdCtrl: self.swapCmdCtrl) {
                 self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
             }
         }
-        root.onMouseMove = { [weak self] pt, dx, dy, bounds in
+        root.onMouseMove = { [weak self] pt, dx, dy in
             guard let self else { return }
             if self.relativeMouse {
                 self.session.sendMouseRel(dx: Int32(dx), dy: Int32(dy))
-            } else if bounds.width > 0 && bounds.height > 0 {
-                let nx = max(0, min(1, pt.x / bounds.width))
-                let ny = max(0, min(1, 1.0 - pt.y / bounds.height))
+            } else {
+                let rect = self.videoView.videoRectInBounds()
+                guard rect.width > 0 && rect.height > 0 else { return }
+                let nx = max(0, min(1, (pt.x - rect.origin.x) / rect.width))
+                let ny = max(0, min(1, 1.0 - (pt.y - rect.origin.y) / rect.height))
                 self.session.sendMouseAbs(
                     x: UInt32(nx * 65535.0),
                     y: UInt32(ny * 65535.0),
@@ -105,9 +140,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
             self?.session.sendWheel(dx: dx, dy: dy)
         }
         root.onFilesDropped = { [weak self] paths in
-            guard let data = try? JSONSerialization.data(withJSONObject: paths),
-                  let json = String(data: data, encoding: .utf8) else { return }
-            self?.session.sendFiles(pathsJson: json)
+            self?.sendFilePaths(paths)
         }
     }
 
@@ -118,6 +151,58 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         btn.bezelStyle = .rounded
         btn.controlSize = .small
         return btn
+    }
+
+    func updateDisplays(_ items: [RemoteDisplayItem]) {
+        self.displays = items
+        DispatchQueue.main.async {
+            self.displayPopup.removeAllItems()
+            if items.isEmpty {
+                self.displayPopup.addItem(withTitle: "主显示器")
+                return
+            }
+            for (idx, d) in items.enumerated() {
+                let label = "屏 \(idx + 1) (\(d.width)×\(d.height))"
+                self.displayPopup.addItem(withTitle: label)
+            }
+        }
+    }
+
+    func updateCursorShape(id: UInt32, width: Int, height: Int, hotX: Int, hotY: Int, rgba: Data) {
+        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return }
+        DispatchQueue.main.async {
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: width * 4,
+                bitsPerPixel: 32
+            ), let dst = rep.bitmapData else { return }
+            rgba.copyBytes(to: dst, count: width * height * 4)
+            let img = NSImage(size: NSSize(width: width, height: height))
+            img.addRepresentation(rep)
+            let hot = NSPoint(x: max(0, min(width - 1, hotX)), y: max(0, min(height - 1, hotY)))
+            self.cursorCache[id] = NSCursor(image: img, hotSpot: hot)
+        }
+    }
+
+    func updateCursorState(shapeId: UInt32, visible: Bool) {
+        DispatchQueue.main.async {
+            guard !self.relativeMouse, self.window?.isKeyWindow == true else { return }
+            if !visible {
+                NSCursor.hide()
+                return
+            }
+            NSCursor.unhide()
+            if let cur = self.cursorCache[shapeId] {
+                cur.set()
+            }
+        }
     }
 
     private var lastFps: Int = 0
@@ -144,6 +229,12 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
 
     private var isGameMode = false
 
+    @objc private func displaySelected() {
+        let idx = displayPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < displays.count else { return }
+        session.switchDisplay(slot: slot, displayId: displays[idx].id)
+    }
+
     @objc private func toggleMode() {
         isGameMode.toggle()
         session.setMode(isGameMode ? "game" : "office")
@@ -153,6 +244,29 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         relativeMouse.toggle()
         CGAssociateMouseAndMouseCursorPosition(boolean_t(relativeMouse ? 0 : 1))
         if relativeMouse { NSCursor.hide() } else { NSCursor.unhide() }
+    }
+
+    @objc private func toggleMic() {
+        micEnabled.toggle()
+        micButton.title = micEnabled ? "麦克风(开)" : "麦克风"
+        onMicToggle?(micEnabled)
+    }
+
+    @objc private func pickAndSendFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            sendFilePaths(panel.urls.map { $0.path })
+        }
+    }
+
+    private func sendFilePaths(_ paths: [String]) {
+        guard !paths.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: paths),
+              let json = String(data: data, encoding: .utf8) else { return }
+        session.sendFiles(pathsJson: json)
     }
 
     @objc private func sendSas() {
@@ -167,6 +281,36 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         close()
     }
 
+    /// Ctrl + Option + Shift + Key hotkeys (matching Windows Ctrl+Alt+Shift+...)
+    private func handleSessionHotkey(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x11: // T: toggle toolbar visibility
+            toolbarPanel.isHidden.toggle()
+            return true
+        case 0x2E: // M: office/game mode
+            toggleMode()
+            return true
+        case 0x0F: // R: relative mouse
+            toggleRelativeMouse()
+            return true
+        case 0x03: // F: fullscreen
+            toggleFullscreen()
+            return true
+        case 0x02: // D: Ctrl+Alt+Del
+            sendSas()
+            return true
+        case 0x07: // X: disconnect
+            disconnectClicked()
+            return true
+        default:
+            return false
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        session.sendReleaseAll()
+    }
+
     func windowWillClose(_ notification: Notification) {
         if relativeMouse {
             CGAssociateMouseAndMouseCursorPosition(1)
@@ -175,14 +319,17 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         }
         if slot == 0 {
             onDisconnect?()
+        } else {
+            session.stopStream(slot: slot)
         }
     }
 }
 
-/// Captures keyboard, mouse, scroll, and drag-and-drop file events over the video view.
+/// Captures keyboard, mouse, scroll, session hotkeys, and drag-and-drop file events over the video view.
 private final class RemoteInputContainerView: NSView {
+    var onHotkey: ((UInt16) -> Bool)?
     var onKeyEvent: ((UInt16, Bool) -> Void)?
-    var onMouseMove: ((NSPoint, CGFloat, CGFloat, NSRect) -> Void)?
+    var onMouseMove: ((NSPoint, CGFloat, CGFloat) -> Void)?
     var onMouseButton: ((UInt32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
     var onFilesDropped: (([String]) -> Void)?
@@ -196,7 +343,14 @@ private final class RemoteInputContainerView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    override func keyDown(with event: NSEvent) { onKeyEvent?(event.keyCode, true) }
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.control, .option, .shift])
+        if mods == [.control, .option, .shift], onHotkey?(event.keyCode) == true {
+            return
+        }
+        onKeyEvent?(event.keyCode, true)
+    }
+
     override func keyUp(with event: NSEvent) { onKeyEvent?(event.keyCode, false) }
     override func flagsChanged(with event: NSEvent) {
         let down: Bool
@@ -213,7 +367,7 @@ private final class RemoteInputContainerView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        onMouseMove?(p, event.deltaX, event.deltaY, bounds)
+        onMouseMove?(p, event.deltaX, event.deltaY)
     }
     override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
     override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }

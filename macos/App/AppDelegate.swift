@@ -292,6 +292,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openDisplayWindow(slot: UInt32, title: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
         let win = RemoteDisplayWindowController(slot: slot, hostTitle: title, session: session, swapCmdCtrl: swapCmdCtrl)
         win.onDisconnect = { [weak self] in self?.stopSession() }
+        win.onMicToggle = { [weak self, weak session] enabled in
+            guard let self, let session else { return }
+            if enabled {
+                self.audioEngine?.startMicrophone { opus, tsUs in
+                    session.sendMicOpus(opus, tsUs: tsUs)
+                }
+            } else {
+                self.audioEngine?.stopMicrophone()
+            }
+        }
         let dec = VideoToolboxDecoder()
         var loggedFirstDecode = false
         dec.onError = { msg in
@@ -388,6 +398,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let label = ev["label"] as? String ?? address
             let fp = ev["fingerprint"] as? String ?? ""
             launcher.emit(event: "connect", payload: ["phase": "verify", "label": label, "fingerprint": fp])
+        case "session_info", "display_changed":
+            if let arr = ev["displays"] as? [[String: Any]] {
+                let items = arr.map { d in
+                    RemoteDisplayItem(
+                        id: UInt32(d["id"] as? Int ?? 0),
+                        name: d["name"] as? String ?? "",
+                        width: d["width"] as? Int ?? 0,
+                        height: d["height"] as? Int ?? 0,
+                        primary: d["primary"] as? Bool ?? false
+                    )
+                }
+                for (_, w) in displayWindows { w.updateDisplays(items) }
+            }
+        case "cursor_shape":
+            if let id = ev["id"] as? Int,
+               let w = ev["width"] as? Int,
+               let h = ev["height"] as? Int,
+               let hx = ev["hot_x"] as? Int,
+               let hy = ev["hot_y"] as? Int,
+               let b64 = ev["rgba_b64"] as? String,
+               let rgba = Data(base64Encoded: b64) {
+                for (_, win) in displayWindows {
+                    win.updateCursorShape(id: UInt32(id), width: w, height: h, hotX: hx, hotY: hy, rgba: rgba)
+                }
+            }
+        case "cursor_state":
+            let slot = UInt32(ev["slot"] as? Int ?? 0)
+            let shapeId = UInt32(ev["shape_id"] as? Int ?? 0)
+            let visible = ev["visible"] as? Bool ?? true
+            displayWindows[slot]?.updateCursorState(shapeId: shapeId, visible: visible)
         case "stream_started":
             let slot = UInt32(ev["slot"] as? Int ?? 0)
             if displayWindows[slot] == nil {
