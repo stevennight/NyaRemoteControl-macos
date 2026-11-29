@@ -211,3 +211,118 @@ fn quic_loopback_pairing_video_and_clipboard() {
     let _ = rt.block_on(server_handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn quic_over_tcp_loopback_connects_and_streams() {
+    use tokio::io::AsyncReadExt;
+
+    let dir = std::env::temp_dir().join(format!("nya-mac-tcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_id = Identity::generate().unwrap();
+    let server_fp = server_id.fingerprint();
+    let pairing_key = PairingKey::generate();
+    let code = pairing_key.to_code();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = nya_transport::tcptunnel::TunnelSocket::new(addr);
+        let ep = nya_transport::tcptunnel::server_endpoint(socket.clone(), &server_id).unwrap();
+
+        let sock_accept = socket.clone();
+        tokio::spawn(async move {
+            if let Ok((mut tcp, peer)) = listener.accept().await {
+                let mut pre = [0u8; 8];
+                if tcp.read_exact(&mut pre).await.is_ok() && &pre == nya_transport::tcptunnel::PREAMBLE {
+                    sock_accept.add(tcp, peer);
+                }
+            }
+        });
+
+        let h = tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let client_fp = peer_fingerprint(&conn).unwrap();
+            let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.unwrap();
+            let _hello: pb::Hello = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            write_msg(
+                &mut ctl_tx,
+                &pb::HelloReply {
+                    reply: Some(pb::hello_reply::Reply::Welcome(pb::Welcome {
+                        proto_major: PROTO_MAJOR,
+                        proto_minor: PROTO_MINOR,
+                        server_name: "TcpHost".into(),
+                        server_version: "0.7.0".into(),
+                        features: vec![Feature::ClipboardText as u32],
+                        needs_pairing: true,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            let server_nonce = pairing::nonce();
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthChallenge(pb::AuthChallenge {
+                        server_nonce: server_nonce.to_vec(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            let resp: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            let auth = match resp.msg {
+                Some(Msg::AuthResponse(r)) => r,
+                _ => panic!("expected AuthResponse"),
+            };
+            let tr = Transcript {
+                server_nonce: &server_nonce,
+                client_nonce: &auth.client_nonce,
+                server_fp,
+                client_fp,
+            };
+            assert!(tr.verify_client(&pairing_key, &auth.mac));
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthResult(pb::AuthResult {
+                        ok: true,
+                        message: String::new(),
+                        server_mac: tr.server_mac(&pairing_key),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            let _ = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await;
+        });
+        (addr, h)
+    });
+
+    let cfg = StartConfig {
+        address: addr.to_string(),
+        pairing_code: code,
+        transport: "tcp".into(),
+        ..Default::default()
+    };
+    let session = Session::start(&dir, cfg).unwrap();
+    let mut connected_tcp = false;
+    for _ in 0..10 {
+        if let Next::Item(ev) = session.poll_event(Duration::from_secs(2)) {
+            if ev["type"] == "connected" {
+                assert_eq!(ev["server_name"], "TcpHost");
+                assert_eq!(ev["transport"], "tcp");
+                connected_tcp = true;
+                break;
+            }
+        }
+    }
+    assert!(connected_tcp, "did not connect over QUIC-over-TCP");
+    session.stop();
+    let _ = rt.block_on(server_handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

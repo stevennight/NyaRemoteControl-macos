@@ -169,6 +169,14 @@ public final class NyaSessionClient {
         if let h = handle { nya_session_request_keyframe(h, slot) }
     }
 
+    public func switchDisplay(slot: UInt32, displayId: UInt32) {
+        if let h = handle { nya_session_switch_display(h, slot, displayId) }
+    }
+
+    public func stopStream(slot: UInt32) {
+        if let h = handle { nya_session_stop_stream(h, slot) }
+    }
+
     public func setMode(_ mode: String) {
         guard let h = handle else { return }
         mode.withCString { nya_session_set_mode(h, $0) }

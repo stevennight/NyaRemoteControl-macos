@@ -1,21 +1,25 @@
-//! QUIC/TCP session loop: handshake, pairing, video streams/datagrams,
-//! audio/mic datagrams, input stream, cursor stream, clipboard & shared folders.
+//! QUIC (UDP & QUIC-over-TCP) session loop: handshake, pairing, auto-reconnect,
+//! full StreamConfig/DisplaySetup, video streams/datagrams, audio/mic datagrams,
+//! input stream, cursor stream, clipboard, file transfers & shared folders.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Result};
 use nya_proto::frame::{datagram_type, stream_type};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::pb::{self, control_msg::Msg, Feature};
 use nya_proto::{
-    DEFAULT_PORT, MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR, PROTO_MINOR,
+    now_us, DEFAULT_PORT, MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR,
+    PROTO_MINOR,
 };
 use nya_transport::endpoint::{client_endpoint, connect, resolve};
 use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
-use nya_transport::videodgram;
+use nya_transport::{tcptunnel, videodgram};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -52,18 +56,173 @@ fn macos_features(cfg: &StartConfig) -> Vec<u32> {
     f
 }
 
+fn build_stream_config(cfg: &StartConfig) -> pb::StreamConfig {
+    let codec = match cfg.codec.as_str() {
+        "h264" => pb::Codec::H264 as i32,
+        "hevc" => pb::Codec::Hevc as i32,
+        "av1" => pb::Codec::Av1 as i32,
+        _ => pb::Codec::Unspecified as i32,
+    };
+    let chroma = match cfg.chroma.as_str() {
+        "444" if cfg.has_444 => pb::Chroma::Yuv444 as i32,
+        "420" => pb::Chroma::Yuv420 as i32,
+        _ => pb::Chroma::Unspecified as i32,
+    };
+    let mode = match cfg.mode.as_str() {
+        "game" => pb::StreamMode::Game as i32,
+        _ => pb::StreamMode::Office as i32,
+    };
+    let bitrate_policy = match cfg.bitrate_policy.as_str() {
+        "quality" => pb::BitratePolicy::Quality as i32,
+        "balanced" => pb::BitratePolicy::Balanced as i32,
+        "smooth" => pb::BitratePolicy::Smooth as i32,
+        "fixed" => pb::BitratePolicy::Fixed as i32,
+        _ => pb::BitratePolicy::Unspecified as i32,
+    };
+    let video_transport = match cfg.video_transport.as_str() {
+        "stream" => pb::VideoTransport::Stream as i32,
+        "datagram" => pb::VideoTransport::Datagram as i32,
+        _ => pb::VideoTransport::Auto as i32,
+    };
+    let bitrate_kbps = if cfg.unlimited_bitrate { 80_000 } else { cfg.bitrate_kbps };
+    pb::StreamConfig {
+        codec,
+        chroma,
+        width: 0,
+        height: 0,
+        fps: cfg.max_fps,
+        bitrate_kbps,
+        mode,
+        bitrate_policy,
+        video_transport,
+        hdr: cfg.hdr && cfg.has_10bit,
+    }
+}
+
+fn build_display_setup(cfg: &StartConfig) -> Option<pb::DisplaySetup> {
+    if cfg.vd_count == 0 && !cfg.physical_off && !cfg.block_input {
+        return None;
+    }
+    let count = cfg.vd_count.min(4);
+    let virtual_screens = (0..count)
+        .map(|_| pb::VirtualScreen {
+            width: cfg.vd_width,
+            height: cfg.vd_height,
+            refresh_hz: cfg.max_fps,
+            scale_percent: 0,
+        })
+        .collect();
+    Some(pb::DisplaySetup {
+        virtual_screens,
+        physical_off: cfg.physical_off && count > 0,
+        block_local_input: cfg.block_input,
+    })
+}
+
+fn build_start_stream(cfg: &StartConfig, slot: u32, display_id: u32) -> pb::StartStream {
+    pb::StartStream {
+        display_id,
+        config: Some(build_stream_config(cfg)),
+        encoder_preference: if cfg.encoder == "auto" {
+            String::new()
+        } else {
+            cfg.encoder.clone()
+        },
+        display_setup: if slot == 0 { build_display_setup(cfg) } else { None },
+        slot,
+    }
+}
+
+async fn connect_one(
+    addr: SocketAddr,
+    identity: &Identity,
+    pinned: Option<Fingerprint>,
+    transport_pref: &str,
+) -> Result<(nya_transport::quinn::Endpoint, nya_transport::quinn::Connection, &'static str)> {
+    if transport_pref == "tcp" {
+        let ep = tcptunnel::client_endpoint(addr).await?;
+        let conn = tokio::time::timeout(Duration::from_secs(6), connect(&ep, addr, identity, pinned))
+            .await
+            .map_err(|_| anyhow!("TCP 连接 {addr} 超时"))??;
+        return Ok((ep, conn, "tcp"));
+    }
+
+    let udp_res: Result<_> = async {
+        let ep = client_endpoint(addr)?;
+        let conn = tokio::time::timeout(Duration::from_secs(5), connect(&ep, addr, identity, pinned))
+            .await
+            .map_err(|_| anyhow!("UDP 连接 {addr} 超时"))??;
+        Ok((ep, conn, "udp"))
+    }
+    .await;
+
+    if udp_res.is_ok() || transport_pref == "udp" {
+        return udp_res;
+    }
+
+    // `auto`: fallback to QUIC over TCP if UDP failed.
+    tracing::info!("UDP to {addr} failed, falling back to QUIC-over-TCP");
+    let ep = tcptunnel::client_endpoint(addr).await?;
+    let conn = tokio::time::timeout(Duration::from_secs(6), connect(&ep, addr, identity, pinned))
+        .await
+        .map_err(|_| anyhow!("TCP 回退连接 {addr} 超时"))??;
+    Ok((ep, conn, "tcp"))
+}
+
+enum LoopOutcome {
+    UserQuit,
+    Dropped { err: anyhow::Error, learned_fp: Option<String>, last_addr: Option<String> },
+    Fatal(anyhow::Error),
+}
+
 pub async fn run(
     _data_dir: PathBuf,
     identity: Identity,
-    cfg: StartConfig,
+    mut cfg: StartConfig,
     shared: Arc<Shared>,
     mut cmds: mpsc::UnboundedReceiver<NetCmd>,
 ) {
-    if let Err(e) = run_once(&identity, &cfg, &shared, &mut cmds).await {
-        tracing::warn!("session ended with error: {e:#}");
-        shared.emit(json!({ "type": "disconnected", "reason": format!("{e:#}") }));
-    } else {
-        shared.emit(json!({ "type": "disconnected", "reason": "" }));
+    let mut ever_connected = false;
+    let mut attempt: u32 = 0;
+
+    loop {
+        match run_once(&identity, &cfg, &shared, &mut cmds, ever_connected).await {
+            LoopOutcome::UserQuit => {
+                shared.emit(json!({ "type": "disconnected", "reason": "" }));
+                return;
+            }
+            LoopOutcome::Fatal(e) => {
+                tracing::warn!("session failed: {e:#}");
+                shared.emit(json!({ "type": "disconnected", "reason": format!("{e:#}") }));
+                return;
+            }
+            LoopOutcome::Dropped { err, learned_fp, last_addr } => {
+                if let Some(fp) = learned_fp {
+                    cfg.fingerprint = fp;
+                }
+                if let Some(a) = last_addr {
+                    cfg.address = a;
+                    cfg.addresses.clear();
+                }
+                ever_connected = true;
+                attempt += 1;
+                if attempt > 24 {
+                    shared.emit(json!({ "type": "disconnected", "reason": format!("重连超时：{err:#}") }));
+                    return;
+                }
+                let backoff = Duration::from_secs((attempt as u64).min(5));
+                shared.emit(json!({ "type": "reconnecting", "attempt": attempt, "reason": format!("{err:#}") }));
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    cmd = cmds.recv() => {
+                        if matches!(cmd, None | Some(NetCmd::Quit)) {
+                            shared.emit(json!({ "type": "disconnected", "reason": "" }));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -72,7 +231,8 @@ async fn run_once(
     cfg: &StartConfig,
     shared: &Arc<Shared>,
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
-) -> Result<()> {
+    is_reconnect: bool,
+) -> LoopOutcome {
     let mut candidates: Vec<String> = Vec::new();
     if !cfg.addresses.is_empty() {
         candidates.extend(cfg.addresses.iter().cloned());
@@ -81,15 +241,19 @@ async fn run_once(
         candidates.insert(0, cfg.address.clone());
     }
     if candidates.is_empty() {
-        bail!("未指定被控端地址");
+        return LoopOutcome::Fatal(anyhow!("未指定被控端地址"));
     }
 
-    let label = candidates[0].clone();
-    shared.emit(json!({ "type": "connecting", "address": label }));
+    if !is_reconnect {
+        shared.emit(json!({ "type": "connecting", "address": candidates[0] }));
+    }
     let pinned = if cfg.fingerprint.is_empty() {
         None
     } else {
-        Some(Fingerprint::from_hex(&cfg.fingerprint).context("invalid pinned fingerprint")?)
+        match Fingerprint::from_hex(&cfg.fingerprint) {
+            Some(f) => Some(f),
+            None => return LoopOutcome::Fatal(anyhow!("无效的证书指纹")),
+        }
     };
 
     let mut last_err = anyhow!("无法连接到被控端");
@@ -102,33 +266,31 @@ async fn run_once(
                 continue;
             }
         };
-        let endpoint = match client_endpoint(addr) {
-            Ok(ep) => ep,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            connect(&endpoint, addr, identity, pinned),
-        )
-        .await
-        {
-            Ok(Ok(c)) => {
-                connected_pair = Some((target_str.clone(), endpoint, c));
+        match connect_one(addr, identity, pinned, &cfg.transport).await {
+            Ok((ep, c, via)) => {
+                connected_pair = Some((target_str.clone(), ep, c, via));
                 break;
             }
-            Ok(Err(e)) => last_err = e,
-            Err(_) => last_err = anyhow!("连接 {target_str} 超时"),
+            Err(e) => last_err = e,
         }
     }
-    let (target_str, _endpoint, conn) = connected_pair.ok_or(last_err)?;
-    let server_fp = peer_fingerprint(&conn).ok_or_else(|| anyhow!("被控端未提供证书指纹"))?;
+    let Some((target_str, _endpoint, conn, via)) = connected_pair else {
+        return if is_reconnect {
+            LoopOutcome::Dropped { err: last_err, learned_fp: None, last_addr: None }
+        } else {
+            LoopOutcome::Fatal(last_err)
+        };
+    };
+
+    let Some(server_fp) = peer_fingerprint(&conn) else {
+        return LoopOutcome::Fatal(anyhow!("被控端未提供证书指纹"));
+    };
     let client_fp = identity.fingerprint();
 
-    // Open control bi-stream and send Hello.
-    let (mut ctl_tx, mut ctl_rx) = conn.open_bi().await.context("open control stream")?;
+    let (mut ctl_tx, mut ctl_rx) = match conn.open_bi().await {
+        Ok(p) => p,
+        Err(e) => return LoopOutcome::Fatal(anyhow!("打开控制流失败：{e}")),
+    };
     let offered = macos_features(cfg);
     let hello = pb::Hello {
         proto_major: PROTO_MAJOR,
@@ -138,15 +300,20 @@ async fn run_once(
         client_version: env!("CARGO_PKG_VERSION").into(),
         features: offered.clone(),
     };
-    write_msg(&mut ctl_tx, &hello).await?;
+    if let Err(e) = write_msg(&mut ctl_tx, &hello).await {
+        return LoopOutcome::Fatal(e.into());
+    }
 
-    let reply: pb::HelloReply = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await?;
+    let reply: pb::HelloReply = match expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await {
+        Ok(r) => r,
+        Err(e) => return LoopOutcome::Fatal(e.into()),
+    };
     let welcome = match reply.reply {
         Some(pb::hello_reply::Reply::Welcome(w)) => w,
         Some(pb::hello_reply::Reply::Reject(r)) => {
-            bail!("被控端拒绝连接：{}", r.message);
+            return LoopOutcome::Fatal(anyhow!("被控端拒绝连接：{}", r.message));
         }
-        None => bail!("被控端返回空握手应答"),
+        None => return LoopOutcome::Fatal(anyhow!("被控端返回空握手应答")),
     };
 
     let offered_set: BTreeSet<u32> = offered.into_iter().collect();
@@ -158,21 +325,26 @@ async fn run_once(
         .collect();
 
     if welcome.needs_pairing {
-        let challenge_msg: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await?;
+        let challenge_msg: pb::ControlMsg = match expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await {
+            Ok(m) => m,
+            Err(e) => return LoopOutcome::Fatal(e.into()),
+        };
         let challenge = match challenge_msg.msg {
             Some(Msg::AuthChallenge(c)) => c,
-            _ => bail!("预期配对质询消息"),
+            _ => return LoopOutcome::Fatal(anyhow!("预期配对质询消息")),
         };
 
         let code = if !cfg.pairing_code.is_empty() {
             cfg.pairing_code.clone()
         } else {
-            shared
-                .ask_pairing_code(&welcome.server_name)
-                .await
-                .ok_or_else(|| anyhow!("已取消配对"))?
+            match shared.ask_pairing_code(&welcome.server_name).await {
+                Some(c) => c,
+                None => return LoopOutcome::UserQuit,
+            }
         };
-        let key = PairingKey::from_code(&code).ok_or_else(|| anyhow!("配对码格式无效"))?;
+        let Some(key) = PairingKey::from_code(&code) else {
+            return LoopOutcome::Fatal(anyhow!("配对码格式无效"));
+        };
         let client_nonce = pairing::nonce();
         let transcript = Transcript {
             server_nonce: &challenge.server_nonce,
@@ -181,43 +353,51 @@ async fn run_once(
             client_fp,
         };
         let mac = transcript.client_mac(&key);
-        write_msg(
+        if let Err(e) = write_msg(
             &mut ctl_tx,
             &ctl(Msg::AuthResponse(pb::AuthResponse {
                 client_nonce: client_nonce.to_vec(),
                 mac,
             })),
         )
-        .await?;
+        .await
+        {
+            return LoopOutcome::Fatal(e.into());
+        }
 
-        let result_msg: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await?;
+        let result_msg: pb::ControlMsg = match expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await {
+            Ok(m) => m,
+            Err(e) => return LoopOutcome::Fatal(e.into()),
+        };
         match result_msg.msg {
             Some(Msg::AuthResult(r)) if r.ok => {
                 if !transcript.verify_server(&key, &r.server_mac) {
-                    bail!("被控端配对证明校验失败");
+                    return LoopOutcome::Fatal(anyhow!("被控端配对证明校验失败"));
                 }
             }
-            Some(Msg::AuthResult(r)) => bail!("配对失败：{}", r.message),
-            _ => bail!("预期配对结果消息"),
+            Some(Msg::AuthResult(r)) => return LoopOutcome::Fatal(anyhow!("配对失败：{}", r.message)),
+            _ => return LoopOutcome::Fatal(anyhow!("预期配对结果消息")),
         }
     } else if pinned.is_none() {
         let ok = shared
             .ask_verify_fingerprint(&welcome.server_name, &server_fp.to_hex())
             .await;
         if !ok {
-            bail!("用户拒绝了未知证书指纹");
+            return LoopOutcome::UserQuit;
         }
     }
 
+    let fp_hex = server_fp.to_hex();
     shared.emit(json!({
         "type": "connected",
         "server_name": welcome.server_name,
         "server_version": welcome.server_version,
-        "fingerprint": server_fp.to_hex(),
+        "fingerprint": fp_hex,
         "address": target_str,
+        "transport": via,
     }));
 
-    // Advertise ClientCaps (VideoToolbox hardware decoder capabilities).
+    // Advertise ClientCaps.
     let mut decoders = vec![pb::CodecCap {
         codec: pb::Codec::H264 as i32,
         chroma: if cfg.has_444 { pb::Chroma::Yuv444 as i32 } else { pb::Chroma::Yuv420 as i32 },
@@ -246,7 +426,7 @@ async fn run_once(
             ten_bit: cfg.has_10bit,
         });
     }
-    write_msg(
+    if let Err(e) = write_msg(
         &mut ctl_tx,
         &ctl(Msg::ClientCaps(pb::ClientCaps {
             decoders,
@@ -255,13 +435,35 @@ async fn run_once(
             max_fps: cfg.max_fps,
         })),
     )
-    .await?;
+    .await
+    {
+        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+    }
 
-    // Open uni input stream.
-    let mut input_tx = conn.open_uni().await.context("open input stream")?;
-    write_varint(&mut input_tx, stream_type::INPUT).await?;
+    // Announce initial shared folders if configured.
+    if active_features.contains(&(Feature::FolderMount as u32)) && !cfg.shared_folders.is_empty() {
+        let folders = cfg
+            .shared_folders
+            .iter()
+            .map(|f| pb::SharedFolder {
+                name: f.name.clone(),
+                read_only: f.read_only,
+            })
+            .collect();
+        let _ = write_msg(&mut ctl_tx, &ctl(Msg::SharedFolders(pb::SharedFolders { folders }))).await;
+    }
 
-    // Spawn incoming uni streams (video, cursor, file).
+    let mut input_tx = match conn.open_uni().await {
+        Ok(s) => s,
+        Err(e) => {
+            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+        }
+    };
+    if let Err(e) = write_varint(&mut input_tx, stream_type::INPUT).await {
+        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+    }
+
+    // Incoming uni streams (video, cursor, file).
     let multi_stream = active_features.contains(&(Feature::MultiStream as u32));
     {
         let conn_u = conn.clone();
@@ -331,7 +533,7 @@ async fn run_once(
         });
     }
 
-    // Spawn incoming bi streams (shared folders FS requests).
+    // Incoming bi streams (shared folders FS requests).
     {
         let conn_b = conn.clone();
         let sh = shared.clone();
@@ -349,7 +551,7 @@ async fn run_once(
         });
     }
 
-    // Spawn incoming datagrams (audio + FEC video datagrams).
+    // Incoming datagrams (audio + FEC video).
     {
         let conn_d = conn.clone();
         let sh = shared.clone();
@@ -360,9 +562,7 @@ async fn run_once(
                     continue;
                 }
                 match dg[0] {
-                    datagram_type::AUDIO => {
-                        sh.deliver_audio(dg.to_vec());
-                    }
+                    datagram_type::AUDIO => sh.deliver_audio(dg.to_vec()),
                     datagram_type::VIDEO => {
                         if let Some(frame) = vrx.push(&dg) {
                             sh.deliver_video(frame.slot as u32, frame.stream_id, frame.data);
@@ -374,30 +574,49 @@ async fn run_once(
         });
     }
 
-    // Main control + command loop.
-    let want_hdr = cfg.hdr && cfg.has_10bit;
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                let _ = write_msg(&mut ctl_tx, &ctl(Msg::Ping(pb::Ping { t_us: now_us() }))).await;
+            }
             msg = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
                 match msg {
-                    Ok(Some(m)) => handle_control_msg(m, shared, want_hdr),
-                    Ok(None) => break,
-                    Err(e) => return Err(anyhow!("控制流断开：{e}")),
+                    Ok(Some(m)) => handle_control_msg(m, shared, cfg),
+                    Ok(None) => return LoopOutcome::UserQuit,
+                    Err(e) => {
+                        return LoopOutcome::Dropped {
+                            err: anyhow!("控制流断开：{e}"),
+                            learned_fp: Some(fp_hex),
+                            last_addr: Some(target_str),
+                        };
+                    }
                 }
             }
             cmd = cmds.recv() => {
-                let Some(cmd) = cmd else { break };
+                let Some(cmd) = cmd else { return LoopOutcome::UserQuit };
                 match cmd {
                     NetCmd::Quit => {
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::Bye(pb::Bye { reason: "user".into() }))).await;
                         conn.close(0u32.into(), b"bye");
-                        break;
+                        return LoopOutcome::UserQuit;
                     }
                     NetCmd::Control(m) => {
-                        write_msg(&mut ctl_tx, &m).await?;
+                        if let Err(e) = write_msg(&mut ctl_tx, &m).await {
+                            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+                        }
+                    }
+                    NetCmd::SwitchDisplay { slot, display_id } => {
+                        let req = build_start_stream(cfg, slot, display_id);
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::StartStream(req))).await;
+                    }
+                    NetCmd::StopStream(slot) => {
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::StopStream(pb::StopStream { slot }))).await;
                     }
                     NetCmd::Input(ev) => {
-                        write_msg(&mut input_tx, &ev).await?;
+                        let _ = write_msg(&mut input_tx, &ev).await;
                     }
                     NetCmd::Mic(dg) => {
                         let _ = conn.send_datagram(dg.into());
@@ -412,10 +631,10 @@ async fn run_once(
                             })
                             .collect();
                         *shared.shares.lock().unwrap() = Arc::new(shares);
-                        write_msg(&mut ctl_tx, &ctl(Msg::SharedFolders(pb::SharedFolders { folders: list }))).await?;
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::SharedFolders(pb::SharedFolders { folders: list }))).await;
                     }
                     NetCmd::CancelTransfer(id) => {
-                        write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: id }))).await?;
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: id }))).await;
                     }
                     NetCmd::RequestFiles { transfer_id, for_paste } => {
                         let purpose = if for_paste {
@@ -423,21 +642,20 @@ async fn run_once(
                         } else {
                             pb::FilePurpose::Unspecified as i32
                         };
-                        write_msg(
+                        let _ = write_msg(
                             &mut ctl_tx,
                             &ctl(Msg::FileRequest(pb::FileRequest { transfer_id, purpose })),
                         )
-                        .await?;
+                        .await;
                     }
                     NetCmd::SendImage(_) | NetCmd::SendFiles(_) | NetCmd::OfferFiles(_) => {}
                 }
             }
         }
     }
-    Ok(())
 }
 
-fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, want_hdr: bool) {
+fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, cfg: &StartConfig) {
     let Some(m) = msg.msg else { return };
     match m {
         Msg::SessionInfo(info) => {
@@ -457,25 +675,31 @@ fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, want_hdr: bool) {
                 })
                 .collect();
             shared.emit(json!({ "type": "session_info", "displays": displays }));
-            // Automatically request the primary display stream once SessionInfo arrives.
-            shared.control(Msg::StartStream(pb::StartStream {
-                display_id: 0,
-                config: Some(pb::StreamConfig {
-                    codec: pb::Codec::Unspecified as i32,
-                    chroma: pb::Chroma::Unspecified as i32,
-                    width: 0,
-                    height: 0,
-                    fps: 0,
-                    bitrate_kbps: 0,
-                    mode: pb::StreamMode::Office as i32,
-                    bitrate_policy: pb::BitratePolicy::Unspecified as i32,
-                    video_transport: pb::VideoTransport::Auto as i32,
-                    hdr: want_hdr,
-                }),
-                encoder_preference: String::new(),
-                display_setup: None,
-                slot: 0,
-            }));
+            shared.control(Msg::StartStream(build_start_stream(cfg, 0, cfg.display)));
+            if cfg.multi_window && info.displays.len() > 1 {
+                for (idx, d) in info.displays.iter().skip(1).enumerate() {
+                    let slot = (idx + 1) as u32;
+                    shared.control(Msg::StartStream(build_start_stream(cfg, slot, d.id)));
+                }
+            }
+        }
+        Msg::DisplayChanged(ch) => {
+            let displays: Vec<serde_json::Value> = ch
+                .displays
+                .iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "width": d.width,
+                        "height": d.height,
+                        "primary": d.primary,
+                        "hdr": d.hdr,
+                        "is_virtual": d.is_virtual,
+                    })
+                })
+                .collect();
+            shared.emit(json!({ "type": "display_changed", "displays": displays }));
         }
         Msg::StreamStarted(st) => {
             let c = st.config.unwrap_or_default();
@@ -489,7 +713,15 @@ fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, want_hdr: bool) {
                 "hdr": c.hdr,
                 "codec": c.codec,
                 "chroma": c.chroma,
+                "encoder_name": st.encoder_name,
             }));
+        }
+        Msg::StreamError(e) => {
+            shared.emit(json!({ "type": "stream_error", "slot": e.slot, "message": e.message }));
+        }
+        Msg::Pong(p) => {
+            let rtt_ms = now_us().saturating_sub(p.t_us) as f64 / 1000.0;
+            shared.emit(json!({ "type": "pong", "rtt_ms": rtt_ms }));
         }
         Msg::ClipboardText(c) => {
             shared.emit(json!({ "type": "clipboard_text", "text": c.text }));

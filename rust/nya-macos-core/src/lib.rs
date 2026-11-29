@@ -374,6 +374,26 @@ pub extern "C" fn nya_session_request_keyframe(session: *mut Session, slot: u32)
 }
 
 #[no_mangle]
+pub extern "C" fn nya_session_switch_display(
+    session: *mut Session,
+    slot: u32,
+    display_id: u32,
+) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SwitchDisplay { slot, display_id });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_session_stop_stream(session: *mut Session, slot: u32) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::StopStream(slot));
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nya_session_set_mode(session: *mut Session, mode: *const c_char) {
     if session.is_null() {
         return;

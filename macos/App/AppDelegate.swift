@@ -206,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let effRaw = appClient.call(cmd: "effective_settings", argsJson: "{\"address\":\"\(targetAddr)\"}")
         var swapCmdCtrl = false
         var wantHdrSetting = true
+        var settingsDict: [String: Any] = [:]
         var clientName = Host.current().localizedName ?? "Mac"
         if let d = effRaw.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -215,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             clientName = data["client_name"] as? String ?? clientName
             if let settings = data["settings"] as? [String: Any] {
+                settingsDict = settings
                 swapCmdCtrl = settings["swap_cmd_ctrl"] as? Bool ?? false
                 wantHdrSetting = settings["hdr"] as? Bool ?? true
             }
@@ -234,6 +236,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "client_name": clientName,
             "fingerprint": fingerprint,
             "pairing_code": pairingCode,
+            "mode": settingsDict["mode"] as? String ?? "office",
+            "display": settingsDict["display"] as? Int ?? 0,
+            "bitrate_kbps": settingsDict["bitrate_kbps"] as? Int ?? 0,
+            "unlimited_bitrate": settingsDict["unlimited_bitrate"] as? Bool ?? false,
+            "bitrate_policy": settingsDict["bitrate_policy"] as? String ?? "auto",
+            "max_fps": settingsDict["max_fps"] as? Int ?? 60,
+            "encoder": settingsDict["encoder"] as? String ?? "auto",
+            "codec": settingsDict["codec"] as? String ?? "auto",
+            "chroma": settingsDict["chroma"] as? String ?? "auto",
+            "audio": settingsDict["audio"] as? Bool ?? true,
+            "clipboard": settingsDict["clipboard"] as? Bool ?? true,
+            "multi_window": settingsDict["multi_window"] as? Bool ?? false,
+            "vd_count": settingsDict["vd_count"] as? Int ?? 0,
+            "physical_off": settingsDict["physical_off"] as? Bool ?? false,
+            "block_input": settingsDict["block_input"] as? Bool ?? false,
+            "vd_width": settingsDict["vd_width"] as? Int ?? 1920,
+            "vd_height": settingsDict["vd_height"] as? Int ?? 1080,
+            "transport": settingsDict["transport"] as? String ?? "auto",
+            "video_transport": settingsDict["video_transport"] as? String ?? "auto",
+            "shared_folders": settingsDict["shared_folders"] as? [[String: Any]] ?? [],
             "hdr": enableHdr,
             "has_hevc": caps.hevc,
             "has_av1": caps.av1,
