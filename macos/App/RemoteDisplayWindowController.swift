@@ -120,9 +120,25 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         return btn
     }
 
+    private var lastFps: Int = 0
+    private var lastBitrateKbps: Int = 0
+    private var lastRttMs: Double = 0
+
     func updateStats(fps: Int, bitrateKbps: Int, rttMs: Double) {
+        lastFps = fps
+        lastBitrateKbps = bitrateKbps
+        if rttMs > 0 { lastRttMs = rttMs }
+        renderStatsLabel()
+    }
+
+    func updateRtt(rttMs: Double) {
+        lastRttMs = rttMs
+        renderStatsLabel()
+    }
+
+    private func renderStatsLabel() {
         DispatchQueue.main.async {
-            self.statsLabel.stringValue = String(format: "%d fps · %.1f Mbps · %.0f ms", fps, Double(bitrateKbps) / 1000.0, rttMs)
+            self.statsLabel.stringValue = String(format: "%d fps · %.1f Mbps · %.0f ms", self.lastFps, Double(self.lastBitrateKbps) / 1000.0, self.lastRttMs)
         }
     }
 

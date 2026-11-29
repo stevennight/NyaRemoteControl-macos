@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingInviteLink: String?
     private var currentSessionTitle: String = ""
     private var currentSwapCmdCtrl: Bool = false
+    private var currentPrintMode: String = "print"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -224,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         self.currentSessionTitle = displayName
         self.currentSwapCmdCtrl = swapCmdCtrl
+        self.currentPrintMode = settingsDict["print_mode"] as? String ?? "print"
         launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
 
         // Only request HDR10 passthrough on true reference HDR/XDR displays;
@@ -393,6 +395,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case "clipboard_text":
             if let text = ev["text"] as? String { clipboard?.applyRemoteText(text) }
+        case "clipboard_image":
+            if let b64 = ev["dib_b64"] as? String, let dib = Data(base64Encoded: b64) {
+                clipboard?.applyRemoteDibImage(dib)
+            }
+        case "print_pdf":
+            if let path = ev["path"] as? String {
+                PrintHandler.handle(pdfUrl: URL(fileURLWithPath: path), mode: currentPrintMode)
+            }
+        case "file_received":
+            if let name = ev["name"] as? String {
+                launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已接收文件：\(name)"])
+            }
+        case "file_sent":
+            if let name = ev["name"] as? String, let ok = ev["ok"] as? Bool {
+                launcher.emit(event: "notice", payload: ["kind": ok ? "ok" : "error", "text": ok ? "已发送文件：\(name)" : "发送失败：\(name)"])
+            }
+        case "file_offer":
+            if let tid = ev["transfer_id"] as? UInt64 {
+                session.requestClipboardFiles(transferId: tid, forPaste: false)
+            }
+        case "pong":
+            if let rtt = ev["rtt_ms"] as? Double {
+                displayWindows[0]?.updateRtt(rttMs: rtt)
+            }
         case "server_stats":
             let slot = UInt32(ev["slot"] as? Int ?? 0)
             let fps = ev["fps"] as? Int ?? 0

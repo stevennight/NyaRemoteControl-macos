@@ -326,3 +326,118 @@ fn quic_over_tcp_loopback_connects_and_streams() {
     let _ = rt.block_on(server_handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn quic_loopback_clipboard_image_and_file_transfer() {
+    let dir = std::env::temp_dir().join(format!("nya-mac-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let server_id = Identity::generate().unwrap();
+    let server_fp = server_id.fingerprint();
+    let pairing_key = PairingKey::generate();
+    let code = pairing_key.to_code();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let ep = server_endpoint("127.0.0.1:0".parse().unwrap(), &server_id).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let client_fp = peer_fingerprint(&conn).unwrap();
+            let (mut ctl_tx, mut ctl_rx) = conn.accept_bi().await.unwrap();
+            let _hello: pb::Hello = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            write_msg(
+                &mut ctl_tx,
+                &pb::HelloReply {
+                    reply: Some(pb::hello_reply::Reply::Welcome(pb::Welcome {
+                        proto_major: PROTO_MAJOR,
+                        proto_minor: PROTO_MINOR,
+                        server_name: "FileHost".into(),
+                        server_version: "0.7.0".into(),
+                        features: vec![
+                            Feature::FileTransfer as u32,
+                            Feature::ClipboardImage as u32,
+                        ],
+                        needs_pairing: true,
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            let server_nonce = pairing::nonce();
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthChallenge(pb::AuthChallenge {
+                        server_nonce: server_nonce.to_vec(),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+            let resp: pb::ControlMsg = expect_msg(&mut ctl_rx, MAX_MESSAGE_LEN).await.unwrap();
+            let auth = match resp.msg {
+                Some(Msg::AuthResponse(r)) => r,
+                _ => panic!("expected AuthResponse"),
+            };
+            let tr = Transcript {
+                server_nonce: &server_nonce,
+                client_nonce: &auth.client_nonce,
+                server_fp,
+                client_fp,
+            };
+            assert!(tr.verify_client(&pairing_key, &auth.mac));
+            write_msg(
+                &mut ctl_tx,
+                &pb::ControlMsg {
+                    msg: Some(Msg::AuthResult(pb::AuthResult {
+                        ok: true,
+                        message: String::new(),
+                        server_mac: tr.server_mac(&pairing_key),
+                    })),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Send a small clipboard DIB image from host to client.
+            let dib = vec![40u8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 32, 0];
+            let hdr = pb::FileHeader {
+                transfer_id: 99,
+                name: "clip.dib".into(),
+                size: dib.len() as u64,
+                purpose: pb::FilePurpose::ClipboardImage as i32,
+                index: 0,
+                count: 1,
+                path: String::new(),
+            };
+            nya_transport::files::send_bytes(&conn, hdr, &dib).await.unwrap();
+
+            let _ = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await;
+        });
+        (addr, h)
+    });
+
+    let cfg = StartConfig {
+        address: addr.to_string(),
+        pairing_code: code,
+        ..Default::default()
+    };
+    let session = Session::start(&dir, cfg).unwrap();
+    let mut got_img = false;
+    for _ in 0..10 {
+        if let Next::Item(ev) = session.poll_event(Duration::from_secs(2)) {
+            if ev["type"] == "clipboard_image" {
+                assert!(ev["dib_b64"].as_str().is_some_and(|s| !s.is_empty()));
+                got_img = true;
+                break;
+            }
+        }
+    }
+    assert!(got_img, "did not receive clipboard_image event");
+    session.stop();
+    let _ = rt.block_on(server_handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

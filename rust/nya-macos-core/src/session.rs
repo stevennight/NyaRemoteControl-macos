@@ -137,9 +137,14 @@ pub struct Shared {
     pair_reply: Mutex<Option<std::sync::mpsc::Sender<Option<String>>>>,
     verify_reply: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     pub shares: Mutex<Arc<nya_transport::folders::Shares>>,
+    pub pending_offers: Mutex<HashMap<u64, Vec<nya_transport::files::Item>>>,
+    next_transfer_id: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
+    pub fn alloc_transfer_id(&self) -> u64 {
+        self.next_transfer_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn emit(&self, ev: Value) {
         let _ = self.events.send(ev);
     }
@@ -250,6 +255,8 @@ impl Session {
             pair_reply: Mutex::new(None),
             verify_reply: Mutex::new(None),
             shares: Mutex::new(Arc::new(initial_shares)),
+            pending_offers: Mutex::new(HashMap::new()),
+            next_transfer_id: std::sync::atomic::AtomicU64::new(1),
         });
 
         let runtime = tokio::runtime::Builder::new_multi_thread()

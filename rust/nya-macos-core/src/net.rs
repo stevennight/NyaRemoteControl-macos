@@ -19,8 +19,9 @@ use nya_proto::{
 use nya_transport::endpoint::{client_endpoint, connect, resolve};
 use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
-use nya_transport::{tcptunnel, videodgram};
+use nya_transport::{files, tcptunnel, videodgram};
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::session::{ctl, NetCmd, Shared, StartConfig};
@@ -463,14 +464,25 @@ async fn run_once(
         return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
     }
 
+    let file_link = Arc::new(files::FileLink::new(conn.clone()));
+    let downloads_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("Downloads")
+        .join("NyaRemoteControl");
+
     // Incoming uni streams (video, cursor, file).
     let multi_stream = active_features.contains(&(Feature::MultiStream as u32));
     {
         let conn_u = conn.clone();
         let sh = shared.clone();
+        let fl = file_link.clone();
+        let dl_dir = downloads_dir.clone();
         tokio::spawn(async move {
             while let Ok(mut rx) = conn_u.accept_uni().await {
                 let sh = sh.clone();
+                let fl = fl.clone();
+                let dl_dir = dl_dir.clone();
                 tokio::spawn(async move {
                     let Ok(Some(ty)) = read_varint(&mut rx).await else { return };
                     match ty {
@@ -523,6 +535,47 @@ async fn run_once(
                                         }));
                                     }
                                     None => {}
+                                }
+                            }
+                        }
+                        stream_type::FILE => {
+                            let Ok(hdr) = files::read_header(&mut rx).await else { return };
+                            let purpose = pb::FilePurpose::try_from(hdr.purpose).unwrap_or(pb::FilePurpose::Save);
+                            let flag = fl.cancels().flag(hdr.transfer_id);
+                            let mut crx = files::Cancellable::new(&mut rx, flag);
+                            match purpose {
+                                pb::FilePurpose::ClipboardImage => {
+                                    if hdr.size <= files::MAX_IMAGE_BYTES {
+                                        let mut bytes = vec![0u8; hdr.size as usize];
+                                        if crx.read_exact(&mut bytes).await.is_ok() {
+                                            let b64 = base64::Engine::encode(
+                                                &base64::engine::general_purpose::STANDARD,
+                                                &bytes,
+                                            );
+                                            sh.emit(json!({ "type": "clipboard_image", "dib_b64": b64 }));
+                                        }
+                                    }
+                                }
+                                pb::FilePurpose::Print => {
+                                    let print_dir = dl_dir.join("打印");
+                                    if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &print_dir, |_| {}).await {
+                                        sh.emit(json!({
+                                            "type": "print_pdf",
+                                            "path": saved.to_string_lossy(),
+                                            "name": hdr.name,
+                                        }));
+                                    }
+                                }
+                                _ => {
+                                    if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |_| {}).await {
+                                        sh.emit(json!({
+                                            "type": "file_received",
+                                            "transfer_id": hdr.transfer_id,
+                                            "path": saved.to_string_lossy(),
+                                            "name": hdr.name,
+                                            "purpose": hdr.purpose,
+                                        }));
+                                    }
                                 }
                             }
                         }
@@ -584,7 +637,7 @@ async fn run_once(
             }
             msg = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
                 match msg {
-                    Ok(Some(m)) => handle_control_msg(m, shared, cfg),
+                    Ok(Some(m)) => handle_control_msg(m, shared, cfg, &file_link),
                     Ok(None) => return LoopOutcome::UserQuit,
                     Err(e) => {
                         return LoopOutcome::Dropped {
@@ -634,6 +687,7 @@ async fn run_once(
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::SharedFolders(pb::SharedFolders { folders: list }))).await;
                     }
                     NetCmd::CancelTransfer(id) => {
+                        file_link.cancels().cancel(id);
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileCancel(pb::FileCancel { transfer_id: id }))).await;
                     }
                     NetCmd::RequestFiles { transfer_id, for_paste } => {
@@ -648,14 +702,75 @@ async fn run_once(
                         )
                         .await;
                     }
-                    NetCmd::SendImage(_) | NetCmd::SendFiles(_) | NetCmd::OfferFiles(_) => {}
+                    NetCmd::SendImage(dib) => {
+                        let fl = file_link.clone();
+                        let tid = shared.alloc_transfer_id();
+                        tokio::spawn(async move {
+                            let hdr = pb::FileHeader {
+                                transfer_id: tid,
+                                name: "clipboard.dib".into(),
+                                size: dib.len() as u64,
+                                purpose: pb::FilePurpose::ClipboardImage as i32,
+                                index: 0,
+                                count: 1,
+                                path: String::new(),
+                            };
+                            let _ = fl.send_bytes(hdr, &dib).await;
+                        });
+                    }
+                    NetCmd::SendFiles(paths) => {
+                        let fl = file_link.clone();
+                        let sh = shared.clone();
+                        let tid = shared.alloc_transfer_id();
+                        tokio::spawn(async move {
+                            let items = files::expand(&paths);
+                            let file_items: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
+                            let count = file_items.len() as u32;
+                            for (idx, item) in file_items.into_iter().enumerate() {
+                                let name = item.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                                let hdr = pb::FileHeader {
+                                    transfer_id: tid,
+                                    name: name.clone(),
+                                    size: item.size,
+                                    purpose: pb::FilePurpose::Save as i32,
+                                    index: idx as u32,
+                                    count,
+                                    path: item.rel,
+                                };
+                                let ok = fl.send_file(hdr, &item.abs, None, |_| {}).await.is_ok();
+                                sh.emit(json!({ "type": "file_sent", "transfer_id": tid, "name": name, "ok": ok }));
+                            }
+                        });
+                    }
+                    NetCmd::OfferFiles(paths) => {
+                        let items = files::expand(&paths);
+                        if !items.is_empty() {
+                            let tid = shared.alloc_transfer_id();
+                            let entries = items
+                                .iter()
+                                .map(|i| pb::FileEntry {
+                                    name: i.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                                    size: i.size,
+                                    path: i.rel.clone(),
+                                    is_dir: i.is_dir,
+                                })
+                                .collect();
+                            shared.pending_offers.lock().unwrap().insert(tid, items);
+                            let _ = write_msg(&mut ctl_tx, &ctl(Msg::FileOffer(pb::FileOffer { transfer_id: tid, files: entries }))).await;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, cfg: &StartConfig) {
+fn handle_control_msg(
+    msg: pb::ControlMsg,
+    shared: &Shared,
+    cfg: &StartConfig,
+    file_link: &Arc<files::FileLink>,
+) {
     let Some(m) = msg.msg else { return };
     match m {
         Msg::SessionInfo(info) => {
@@ -761,6 +876,37 @@ fn handle_control_msg(msg: pb::ControlMsg, shared: &Shared, cfg: &StartConfig) {
                 .map(|f| json!({ "name": f.name, "size": f.size, "path": f.path, "is_dir": f.is_dir }))
                 .collect();
             shared.emit(json!({ "type": "file_offer", "transfer_id": o.transfer_id, "files": files }));
+        }
+        Msg::FileRequest(req) => {
+            if let Some(items) = shared.pending_offers.lock().unwrap().get(&req.transfer_id).cloned() {
+                let fl = file_link.clone();
+                let tid = req.transfer_id;
+                let purpose = if req.purpose == pb::FilePurpose::Clipboard as i32 {
+                    pb::FilePurpose::Clipboard as i32
+                } else {
+                    pb::FilePurpose::Save as i32
+                };
+                tokio::spawn(async move {
+                    let file_items: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
+                    let count = file_items.len() as u32;
+                    for (idx, item) in file_items.into_iter().enumerate() {
+                        let name = item.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                        let hdr = pb::FileHeader {
+                            transfer_id: tid,
+                            name,
+                            size: item.size,
+                            purpose,
+                            index: idx as u32,
+                            count,
+                            path: item.rel,
+                        };
+                        let _ = fl.send_file(hdr, &item.abs, None, |_| {}).await;
+                    }
+                });
+            }
+        }
+        Msg::FileCancel(c) => {
+            file_link.cancels().cancel(c.transfer_id);
         }
         Msg::FolderMountStatus(s) => {
             shared.emit(json!({
