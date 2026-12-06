@@ -406,6 +406,45 @@ pub extern "C" fn nya_session_set_mode(session: *mut Session, mode: *const c_cha
 }
 
 #[no_mangle]
+pub extern "C" fn nya_session_set_display_setup(
+    session: *mut Session,
+    vd_count: u32,
+    physical_off: bool,
+    block_input: bool,
+    vd_width: u32,
+    vd_height: u32,
+    scale_percent: u32,
+) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SetDisplaySetup {
+            vd_count,
+            physical_off,
+            block_input,
+            vd_width,
+            vd_height,
+            scale_percent,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_session_set_bitrate_policy(session: *mut Session, policy: *const c_char) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SetBitratePolicy(cstr_to_string(policy)));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nya_session_set_transport(session: *mut Session, transport: *const c_char) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SetTransport(cstr_to_string(transport)));
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nya_session_set_clipboard_text(session: *mut Session, utf8_text: *const c_char) {
     if session.is_null() {
         return;

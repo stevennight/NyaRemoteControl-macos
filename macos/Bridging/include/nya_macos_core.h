@@ -141,6 +141,17 @@ void nya_session_request_keyframe(NyaSessionHandle *session, uint32_t slot);
 void nya_session_switch_display(NyaSessionHandle *session, uint32_t slot, uint32_t display_id);
 void nya_session_stop_stream(NyaSessionHandle *session, uint32_t slot);
 void nya_session_set_mode(NyaSessionHandle *session, const char *mode);
+void nya_session_set_display_setup(
+    NyaSessionHandle *session,
+    uint32_t vd_count,
+    bool physical_off,
+    bool block_input,
+    uint32_t vd_width,
+    uint32_t vd_height,
+    uint32_t scale_percent
+);
+void nya_session_set_bitrate_policy(NyaSessionHandle *session, const char *policy);
+void nya_session_set_transport(NyaSessionHandle *session, const char *transport);
 void nya_session_set_clipboard_text(NyaSessionHandle *session, const char *utf8_text);
 void nya_session_set_clipboard_image_dib(NyaSessionHandle *session, const uint8_t *dib_data, size_t dib_len);
 void nya_session_offer_clipboard_files(NyaSessionHandle *session, const char *paths_json);

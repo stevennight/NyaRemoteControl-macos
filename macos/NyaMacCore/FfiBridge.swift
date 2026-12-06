@@ -182,6 +182,29 @@ public final class NyaSessionClient {
         mode.withCString { nya_session_set_mode(h, $0) }
     }
 
+    public func setDisplaySetup(
+        vdCount: UInt32,
+        physicalOff: Bool,
+        blockInput: Bool,
+        vdWidth: UInt32 = 0,
+        vdHeight: UInt32 = 0,
+        scalePercent: UInt32 = 0
+    ) {
+        if let h = handle {
+            nya_session_set_display_setup(h, vdCount, physicalOff, blockInput, vdWidth, vdHeight, scalePercent)
+        }
+    }
+
+    public func setBitratePolicy(_ policy: String) {
+        guard let h = handle else { return }
+        policy.withCString { nya_session_set_bitrate_policy(h, $0) }
+    }
+
+    public func setTransport(_ transport: String) {
+        guard let h = handle else { return }
+        transport.withCString { nya_session_set_transport(h, $0) }
+    }
+
     public func setClipboardText(_ text: String) {
         guard let h = handle else { return }
         text.withCString { nya_session_set_clipboard_text(h, $0) }

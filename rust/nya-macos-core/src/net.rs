@@ -110,7 +110,7 @@ fn build_display_setup(cfg: &StartConfig) -> Option<pb::DisplaySetup> {
             width: cfg.vd_width,
             height: cfg.vd_height,
             refresh_hz: cfg.max_fps,
-            scale_percent: 0,
+            scale_percent: cfg.vd_scale_percent,
         })
         .collect();
     Some(pb::DisplaySetup {
@@ -172,6 +172,7 @@ async fn connect_one(
 
 enum LoopOutcome {
     UserQuit,
+    SwitchTransport { learned_fp: Option<String>, last_addr: Option<String> },
     Dropped { err: anyhow::Error, learned_fp: Option<String>, last_addr: Option<String> },
     Fatal(anyhow::Error),
 }
@@ -187,7 +188,7 @@ pub async fn run(
     let mut attempt: u32 = 0;
 
     loop {
-        match run_once(&identity, &cfg, &shared, &mut cmds, ever_connected).await {
+        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected).await {
             LoopOutcome::UserQuit => {
                 shared.emit(json!({ "type": "disconnected", "reason": "" }));
                 return;
@@ -196,6 +197,18 @@ pub async fn run(
                 tracing::warn!("session failed: {e:#}");
                 shared.emit(json!({ "type": "disconnected", "reason": format!("{e:#}") }));
                 return;
+            }
+            LoopOutcome::SwitchTransport { learned_fp, last_addr } => {
+                if let Some(fp) = learned_fp {
+                    cfg.fingerprint = fp;
+                }
+                if let Some(a) = last_addr {
+                    cfg.address = a;
+                    cfg.addresses.clear();
+                }
+                ever_connected = true;
+                attempt = 0;
+                shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": "切换传输方式" }));
             }
             LoopOutcome::Dropped { err, learned_fp, last_addr } => {
                 if let Some(fp) = learned_fp {
@@ -229,7 +242,7 @@ pub async fn run(
 
 async fn run_once(
     identity: &Identity,
-    cfg: &StartConfig,
+    cfg: &mut StartConfig,
     shared: &Arc<Shared>,
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
     is_reconnect: bool,
@@ -657,16 +670,63 @@ async fn run_once(
                         return LoopOutcome::UserQuit;
                     }
                     NetCmd::Control(m) => {
+                        if let Some(Msg::SetMode(ref sm)) = m.msg {
+                            cfg.mode = if sm.mode == pb::StreamMode::Game as i32 {
+                                "game".into()
+                            } else {
+                                "office".into()
+                            };
+                        }
                         if let Err(e) = write_msg(&mut ctl_tx, &m).await {
                             return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
                         }
                     }
                     NetCmd::SwitchDisplay { slot, display_id } => {
+                        if slot == 0 {
+                            cfg.display = display_id;
+                        }
                         let req = build_start_stream(cfg, slot, display_id);
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::StartStream(req))).await;
                     }
                     NetCmd::StopStream(slot) => {
                         let _ = write_msg(&mut ctl_tx, &ctl(Msg::StopStream(pb::StopStream { slot }))).await;
+                    }
+                    NetCmd::SetDisplaySetup {
+                        vd_count,
+                        physical_off,
+                        block_input,
+                        vd_width,
+                        vd_height,
+                        scale_percent,
+                    } => {
+                        cfg.vd_count = vd_count.min(4);
+                        cfg.physical_off = physical_off && cfg.vd_count > 0;
+                        cfg.block_input = block_input;
+                        if vd_width > 0 {
+                            cfg.vd_width = vd_width;
+                        }
+                        if vd_height > 0 {
+                            cfg.vd_height = vd_height;
+                        }
+                        cfg.vd_scale_percent = scale_percent;
+                        let target_disp = if cfg.vd_count > 0 { 0 } else { cfg.display };
+                        let req = build_start_stream(cfg, 0, target_disp);
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::StartStream(req))).await;
+                    }
+                    NetCmd::SetBitratePolicy(policy) => {
+                        cfg.bitrate_policy = policy;
+                        let req = build_start_stream(cfg, 0, cfg.display);
+                        let _ = write_msg(&mut ctl_tx, &ctl(Msg::StartStream(req))).await;
+                    }
+                    NetCmd::SetTransport(transport) => {
+                        if cfg.transport != transport {
+                            cfg.transport = transport;
+                            conn.close(0u32.into(), b"switch_transport");
+                            return LoopOutcome::SwitchTransport {
+                                learned_fp: Some(fp_hex),
+                                last_addr: Some(target_str),
+                            };
+                        }
                     }
                     NetCmd::Input(ev) => {
                         let _ = write_msg(&mut input_tx, &ev).await;
@@ -783,13 +843,23 @@ fn handle_control_msg(
                         "name": d.name,
                         "width": d.width,
                         "height": d.height,
+                        "refresh_hz": d.refresh_hz,
                         "primary": d.primary,
                         "hdr": d.hdr,
                         "is_virtual": d.is_virtual,
+                        "virtual_index": d.virtual_index,
                     })
                 })
                 .collect();
-            shared.emit(json!({ "type": "session_info", "displays": displays }));
+            shared.emit(json!({
+                "type": "session_info",
+                "host_name": info.host_name,
+                "displays": displays,
+                "virtual_display_available": info.virtual_display_available,
+                "mic_device": info.mic_device,
+                "gamepad_available": info.gamepad_available,
+                "usb_available": info.usb_available,
+            }));
             shared.control(Msg::StartStream(build_start_stream(cfg, 0, cfg.display)));
             if cfg.multi_window && info.displays.len() > 1 {
                 for (idx, d) in info.displays.iter().skip(1).enumerate() {
@@ -808,9 +878,11 @@ fn handle_control_msg(
                         "name": d.name,
                         "width": d.width,
                         "height": d.height,
+                        "refresh_hz": d.refresh_hz,
                         "primary": d.primary,
                         "hdr": d.hdr,
                         "is_virtual": d.is_virtual,
+                        "virtual_index": d.virtual_index,
                     })
                 })
                 .collect();
@@ -822,10 +894,16 @@ fn handle_control_msg(
             shared.emit(json!({
                 "type": "stream_started",
                 "slot": st.slot,
+                "display_id": st.display_id,
                 "width": c.width,
                 "height": c.height,
+                "source_width": st.source_width,
+                "source_height": st.source_height,
                 "fps": c.fps,
+                "bitrate_kbps": c.bitrate_kbps,
+                "mode": c.mode,
                 "hdr": c.hdr,
+                "hdr_tonemapped": st.hdr_tonemapped,
                 "codec": c.codec,
                 "chroma": c.chroma,
                 "encoder_name": st.encoder_name,
@@ -855,10 +933,15 @@ fn handle_control_msg(
                 "slot": s.slot,
                 "fps": s.fps,
                 "bitrate_kbps": s.bitrate_kbps,
+                "target_kbps": s.target_kbps,
+                "bitrate_note": s.bitrate_note,
                 "encode_ms_p50": s.encode_ms_p50,
+                "encode_ms_p99": s.encode_ms_p99,
                 "capture_ms_p50": s.capture_ms_p50,
+                "fec_percent": s.fec_percent,
                 "path_rtt_ms": s.path_rtt_ms,
                 "path_loss_pct": s.path_loss_pct,
+                "capture_note": s.capture_note,
             }));
         }
         Msg::GamepadRumble(r) => {
