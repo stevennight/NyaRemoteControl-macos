@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentVirtualDisplayAvailable: Bool = false
     private var currentMicDevice: String = ""
     private var pendingOpenNewVirtualWindow: Bool = false
+    private var virtualResizeTimer: Timer?
+    private var lastSentVirtualSize: (UInt32, UInt32) = (0, 0)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -403,6 +405,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.onTakeControl = { [weak session] kick in
             session?.takeControl(kick: kick)
         }
+        if slot == 0 {
+            win.onWindowBackingSizeChanged = { [weak self, weak session] w, h in
+                guard let self, let session, self.currentVdCount > 0 else { return }
+                guard w >= 640, h >= 480 else { return }
+                if self.lastSentVirtualSize == (w, h) { return }
+                self.virtualResizeTimer?.invalidate()
+                self.virtualResizeTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self, weak session] _ in
+                    guard let self, let session, self.currentVdCount > 0 else { return }
+                    self.lastSentVirtualSize = (w, h)
+                    session.setDisplaySetup(
+                        vdCount: self.currentVdCount,
+                        physicalOff: self.currentPhysicalOff,
+                        blockInput: self.currentBlockInput,
+                        vdWidth: w,
+                        vdHeight: h
+                    )
+                }
+            }
+        }
         let dec = VideoToolboxDecoder()
         var loggedFirstDecode = false
         dec.onError = { msg in
@@ -495,7 +516,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if displayWindows[0] == nil {
                 openDisplayWindow(slot: 0, title: serverName, session: session, swapCmdCtrl: swapCmdCtrl)
             }
-            for (_, w) in displayWindows { w.updateTransport(via) }
+            for (_, w) in displayWindows {
+                w.updateTransport(via)
+                w.updateReconnectBanner(attempt: 0, reason: "")
+            }
+        case "reconnecting":
+            let attempt = ev["attempt"] as? Int ?? 1
+            let reason = ev["reason"] as? String ?? ""
+            for (_, w) in displayWindows {
+                w.updateReconnectBanner(attempt: attempt, reason: reason)
+            }
+        case "session_role":
+            let controlling = ev["controlling"] as? Bool ?? true
+            let controller = ev["controller"] as? String ?? ""
+            let viewers = ev["viewers"] as? [String] ?? []
+            for (_, w) in displayWindows {
+                w.updateSessionRole(controlling: controlling, controller: controller, viewers: viewers)
+            }
         case "need_pairing_code":
             let label = ev["label"] as? String ?? address
             launcher.emit(event: "connect", payload: ["phase": "pairing", "label": label])
@@ -690,6 +727,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isStoppingSession else { return }
         isStoppingSession = true
         defer { isStoppingSession = false }
+
+        virtualResizeTimer?.invalidate()
+        virtualResizeTimer = nil
+        lastSentVirtualSize = (0, 0)
 
         clipboard?.stop(); clipboard = nil
         gamepad?.stop(); gamepad = nil

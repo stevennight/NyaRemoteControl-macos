@@ -63,6 +63,20 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private let moreMenuBtn: NSButton
     private let disconnectBtn: NSButton
 
+    // Floating Stats HUD (top-left, toggled via Ctrl+Option+Shift+S)
+    private let statsHudView: NSVisualEffectView
+    private let statsHudLabel: NSTextField
+
+    // Multi-client viewer takeover banner (top-center below toolbar)
+    private let viewerBannerView: NSVisualEffectView
+    private let viewerBannerLabel: NSTextField
+    private let takeControlBtn: NSButton
+    private let kickControlBtn: NSButton
+
+    // Reconnecting status pill
+    private let reconnectBannerView: NSVisualEffectView
+    private let reconnectLabel: NSTextField
+
     private var toolbarPinned: Bool = false
     private var isMenuOpen: Bool = false
     private var collapseTimer: Timer?
@@ -192,6 +206,64 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.disconnectBtn = Self.makeHudButton("断开")
         self.disconnectBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.42, alpha: 1.0)
 
+        // Floating Stats HUD (top-left)
+        self.statsHudView = NSVisualEffectView()
+        self.statsHudView.translatesAutoresizingMaskIntoConstraints = false
+        self.statsHudView.material = .hudWindow
+        self.statsHudView.blendingMode = .withinWindow
+        self.statsHudView.state = .active
+        self.statsHudView.appearance = darkAppearance
+        self.statsHudView.wantsLayer = true
+        self.statsHudView.layer?.cornerRadius = 10
+        self.statsHudView.layer?.borderWidth = 0.5
+        self.statsHudView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+        self.statsHudView.isHidden = true
+
+        self.statsHudLabel = NSTextField(wrappingLabelWithString: "")
+        self.statsHudLabel.translatesAutoresizingMaskIntoConstraints = false
+        self.statsHudLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        self.statsHudLabel.textColor = NSColor(white: 0.94, alpha: 1.0)
+        self.statsHudLabel.isSelectable = false
+
+        // Multi-client viewer takeover banner
+        self.viewerBannerView = NSVisualEffectView()
+        self.viewerBannerView.translatesAutoresizingMaskIntoConstraints = false
+        self.viewerBannerView.material = .hudWindow
+        self.viewerBannerView.blendingMode = .withinWindow
+        self.viewerBannerView.state = .active
+        self.viewerBannerView.appearance = darkAppearance
+        self.viewerBannerView.wantsLayer = true
+        self.viewerBannerView.layer?.cornerRadius = 10
+        self.viewerBannerView.layer?.borderWidth = 0.75
+        self.viewerBannerView.layer?.borderColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.25, alpha: 0.55).cgColor
+        self.viewerBannerView.isHidden = true
+
+        self.viewerBannerLabel = NSTextField(labelWithString: "正在观看")
+        self.viewerBannerLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        self.viewerBannerLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.45, alpha: 1.0)
+
+        self.takeControlBtn = Self.makeHudButton("接管操作")
+        self.kickControlBtn = Self.makeHudButton("顶掉对方")
+        self.kickControlBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.45, alpha: 1.0)
+
+        // Reconnecting banner
+        self.reconnectBannerView = NSVisualEffectView()
+        self.reconnectBannerView.translatesAutoresizingMaskIntoConstraints = false
+        self.reconnectBannerView.material = .hudWindow
+        self.reconnectBannerView.blendingMode = .withinWindow
+        self.reconnectBannerView.state = .active
+        self.reconnectBannerView.appearance = darkAppearance
+        self.reconnectBannerView.wantsLayer = true
+        self.reconnectBannerView.layer?.cornerRadius = 10
+        self.reconnectBannerView.layer?.borderWidth = 0.75
+        self.reconnectBannerView.layer?.borderColor = NSColor(calibratedRed: 0.45, green: 0.75, blue: 1.0, alpha: 0.5).cgColor
+        self.reconnectBannerView.isHidden = true
+
+        self.reconnectLabel = NSTextField(labelWithString: "")
+        self.reconnectLabel.translatesAutoresizingMaskIntoConstraints = false
+        self.reconnectLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        self.reconnectLabel.textColor = .white
+
         super.init(window: win)
         win.delegate = self
 
@@ -212,6 +284,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.moreMenuBtn.action = #selector(showMoreMenu)
         self.disconnectBtn.target = self
         self.disconnectBtn.action = #selector(disconnectClicked)
+        self.takeControlBtn.target = self
+        self.takeControlBtn.action = #selector(takeControlClicked)
+        self.kickControlBtn.target = self
+        self.kickControlBtn.action = #selector(kickControlClicked)
 
         // Assemble collapsed pill
         pillView.addSubview(pillButton)
@@ -258,6 +334,55 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             toolbarView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             toolbarView.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
             toolbarView.heightAnchor.constraint(equalToConstant: 36),
+        ])
+
+        // Assemble Stats HUD
+        statsHudView.addSubview(statsHudLabel)
+        NSLayoutConstraint.activate([
+            statsHudLabel.leadingAnchor.constraint(equalTo: statsHudView.leadingAnchor, constant: 10),
+            statsHudLabel.trailingAnchor.constraint(equalTo: statsHudView.trailingAnchor, constant: -10),
+            statsHudLabel.topAnchor.constraint(equalTo: statsHudView.topAnchor, constant: 8),
+            statsHudLabel.bottomAnchor.constraint(equalTo: statsHudView.bottomAnchor, constant: -8),
+        ])
+        root.addSubview(statsHudView)
+        NSLayoutConstraint.activate([
+            statsHudView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            statsHudView.topAnchor.constraint(equalTo: root.topAnchor, constant: 52),
+            statsHudView.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
+        ])
+
+        // Assemble Viewer Takeover Banner
+        let viewerStack = NSStackView(views: [viewerBannerLabel, takeControlBtn, kickControlBtn])
+        viewerStack.translatesAutoresizingMaskIntoConstraints = false
+        viewerStack.orientation = .horizontal
+        viewerStack.alignment = .centerY
+        viewerStack.spacing = 8
+        viewerStack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 10)
+        viewerBannerView.addSubview(viewerStack)
+        NSLayoutConstraint.activate([
+            viewerStack.leadingAnchor.constraint(equalTo: viewerBannerView.leadingAnchor),
+            viewerStack.trailingAnchor.constraint(equalTo: viewerBannerView.trailingAnchor),
+            viewerStack.topAnchor.constraint(equalTo: viewerBannerView.topAnchor),
+            viewerStack.bottomAnchor.constraint(equalTo: viewerBannerView.bottomAnchor),
+        ])
+        root.addSubview(viewerBannerView)
+        NSLayoutConstraint.activate([
+            viewerBannerView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            viewerBannerView.topAnchor.constraint(equalTo: root.topAnchor, constant: 52),
+        ])
+
+        // Assemble Reconnect Banner
+        reconnectBannerView.addSubview(reconnectLabel)
+        NSLayoutConstraint.activate([
+            reconnectLabel.leadingAnchor.constraint(equalTo: reconnectBannerView.leadingAnchor, constant: 14),
+            reconnectLabel.trailingAnchor.constraint(equalTo: reconnectBannerView.trailingAnchor, constant: -14),
+            reconnectLabel.topAnchor.constraint(equalTo: reconnectBannerView.topAnchor, constant: 7),
+            reconnectLabel.bottomAnchor.constraint(equalTo: reconnectBannerView.bottomAnchor, constant: -7),
+        ])
+        root.addSubview(reconnectBannerView)
+        NSLayoutConstraint.activate([
+            reconnectBannerView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            reconnectBannerView.topAnchor.constraint(equalTo: root.topAnchor, constant: 96),
         ])
 
         // Start expanded for 3 seconds so the user sees the toolbar, then auto-hide into the pill.
@@ -482,6 +607,32 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     func updateSoundMuted(_ muted: Bool) {
         soundMuted = muted
         refreshButtonStates()
+        refreshStatsHud()
+    }
+
+    func updateSessionRole(controlling: Bool, controller: String, viewers: [String]) {
+        self.controlling = controlling
+        DispatchQueue.main.async {
+            if controlling {
+                self.viewerBannerView.isHidden = true
+            } else {
+                let who = controller.isEmpty ? "其他设备" : controller
+                self.viewerBannerLabel.stringValue = "正在观看 · \(who) 正在操作"
+                self.viewerBannerView.isHidden = false
+            }
+        }
+    }
+
+    func updateReconnectBanner(attempt: Int, reason: String) {
+        DispatchQueue.main.async {
+            if attempt <= 0 {
+                self.reconnectBannerView.isHidden = true
+            } else {
+                let note = reason.isEmpty ? "" : "（\(reason)）"
+                self.reconnectLabel.stringValue = "正在重连（第 \(attempt) 次）\(note)…"
+                self.reconnectBannerView.isHidden = false
+            }
+        }
     }
 
     private func refreshBadges() {
@@ -490,6 +641,36 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             let via = self.activeTransport.uppercased()
             self.hostBadgeLabel.stringValue = "\(self.hostTitle) · \(rttStr)"
             self.pillButton.title = "▾ \(self.hostTitle) · \(rttStr) · \(via)"
+        }
+        refreshStatsHud()
+    }
+
+    private func refreshStatsHud() {
+        guard statsVisible else { return }
+        DispatchQueue.main.async {
+            let res = self.stats.width > 0 ? "\(self.stats.width)×\(self.stats.height)" : "--"
+            let dyn = self.stats.hdr ? "HDR10" : "SDR"
+            let enc = self.stats.encoderName.isEmpty ? self.stats.codecName : "\(self.stats.codecName) (\(self.stats.encoderName))"
+            let mbps = Double(self.stats.bitrateKbps) / 1000.0
+            let tgt = Double(self.stats.targetKbps) / 1000.0
+            let rateStr = self.stats.targetKbps > 0
+                ? String(format: "%.1f / %.1f Mbps", mbps, tgt)
+                : String(format: "%.1f Mbps", mbps)
+            let fecStr = self.stats.fecPercent > 0 ? " · FEC \(self.stats.fecPercent)%" : ""
+            let encP99 = self.stats.encodeMsP99 > 0 ? String(format: " (p99 %.1f)", self.stats.encodeMsP99) : ""
+            let soundStr = self.soundMuted ? "静音" : "正常"
+            let micStr = self.micEnabled ? " · 麦克风开" : ""
+            var lines = [
+                "\(res) \(dyn) · \(enc)",
+                String(format: "%d fps · %@", self.stats.fps, rateStr),
+                String(format: "RTT %.0f ms · 丢包 %.1f%% · %@%@", self.stats.rttMs, self.stats.lossPct, self.activeTransport.uppercased(), fecStr),
+                String(format: "采集 %.1f ms · 编码 %.1f ms%@", self.stats.captureMsP50, self.stats.encodeMsP50, encP99),
+                "声音：\(soundStr)\(micStr) · 模式：\(self.isGameMode ? "游戏" : "办公")",
+            ]
+            if !self.stats.captureNote.isEmpty {
+                lines.append("⚠ \(self.stats.captureNote)")
+            }
+            self.statsHudLabel.stringValue = lines.joined(separator: "\n")
         }
     }
 
@@ -957,7 +1138,19 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func toggleStatsPanel() {
         statsVisible.toggle()
+        statsHudView.isHidden = !statsVisible
+        if statsVisible {
+            refreshStatsHud()
+        }
         onStatsVisibilityChanged?(statsVisible)
+    }
+
+    @objc private func takeControlClicked() {
+        onTakeControl?(false)
+    }
+
+    @objc private func kickControlClicked() {
+        onTakeControl?(true)
     }
 
     @objc private func menuTogglePin() {
