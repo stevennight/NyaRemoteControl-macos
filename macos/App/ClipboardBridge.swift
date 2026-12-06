@@ -59,6 +59,18 @@ final class ClipboardBridge {
         }
     }
 
+    func applyRemoteFiles(_ paths: [String]) {
+        let urls = paths.map { URL(fileURLWithPath: $0) as NSURL }
+        guard !urls.isEmpty else { return }
+        DispatchQueue.main.async {
+            self.suppressNext = true
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(urls)
+            self.lastChangeCount = pb.changeCount
+        }
+    }
+
     private func pollLocalPasteboard() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }

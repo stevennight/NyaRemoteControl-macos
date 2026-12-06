@@ -1,11 +1,17 @@
+import CoreHaptics
 import Foundation
 import GameController
 import NyaMacCore
 
-/// Maps USB / Bluetooth macOS `GCController` state to `nya.v1.Gamepad` (XInput layout).
+/// Maps USB / Bluetooth macOS `GCController` state to `nya.v1.Gamepad` (XInput layout)
+/// and drives `CoreHaptics` rumble feedback from host `GamepadRumble` messages.
 final class GamepadManager {
     private let session: NyaSessionClient
     private var observers: [NSObjectProtocol] = []
+    private var leftHapticEngine: CHHapticEngine?
+    private var rightHapticEngine: CHHapticEngine?
+    private var leftPlayer: CHHapticAdvancedPatternPlayer?
+    private var rightPlayer: CHHapticAdvancedPatternPlayer?
 
     init(session: NyaSessionClient) {
         self.session = session
@@ -17,6 +23,7 @@ final class GamepadManager {
             if let c = n.object as? GCController { self?.attach(c) }
         })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
+            self?.stopHaptics()
             self?.session.sendGamepad(index: 0, connected: false, buttons: 0, leftTrigger: 0, rightTrigger: 0, lx: 0, ly: 0, rx: 0, ry: 0)
         })
         for c in GCController.controllers() {
@@ -25,12 +32,24 @@ final class GamepadManager {
     }
 
     func stop() {
+        stopHaptics()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
     }
 
+    func rumble(index: UInt32, largeMotor: UInt32, smallMotor: UInt32) {
+        guard index == 0 else { return }
+        let largeIntensity = min(1.0, max(0.0, Float(largeMotor) / 255.0))
+        let smallIntensity = min(1.0, max(0.0, Float(smallMotor) / 255.0))
+        DispatchQueue.main.async {
+            self.applyRumble(engine: self.leftHapticEngine, player: &self.leftPlayer, intensity: largeIntensity, sharpness: 0.25)
+            self.applyRumble(engine: self.rightHapticEngine, player: &self.rightPlayer, intensity: smallIntensity, sharpness: 0.85)
+        }
+    }
+
     private func attach(_ controller: GCController) {
         guard let gp = controller.extendedGamepad else { return }
+        setupHaptics(for: controller)
         gp.valueChangedHandler = { [weak self] pad, _ in
             guard let self else { return }
             var buttons: UInt32 = 0
@@ -61,5 +80,54 @@ final class GamepadManager {
                 ry: Int32(pad.rightThumbstick.yAxis.value * 32767.0)
             )
         }
+    }
+
+    private func setupHaptics(for controller: GCController) {
+        stopHaptics()
+        guard let haptics = controller.haptics else { return }
+        if let left = haptics.createEngine(withLocality: .leftHandle) ?? haptics.createEngine(withLocality: .default) {
+            try? left.start()
+            self.leftHapticEngine = left
+        }
+        if let right = haptics.createEngine(withLocality: .rightHandle) {
+            try? right.start()
+            self.rightHapticEngine = right
+        }
+    }
+
+    private func applyRumble(
+        engine: CHHapticEngine?,
+        player: inout CHHapticAdvancedPatternPlayer?,
+        intensity: Float,
+        sharpness: Float
+    ) {
+        try? player?.stop(atTime: CHHapticTimeImmediate)
+        player = nil
+        guard let engine, intensity > 0.01 else { return }
+        let event = CHHapticEvent(
+            eventType: .hapticContinuous,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+            ],
+            relativeTime: 0,
+            duration: 1.5
+        )
+        guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
+              let p = try? engine.makeAdvancedPlayer(with: pattern) else { return }
+        try? engine.start()
+        try? p.start(atTime: CHHapticTimeImmediate)
+        player = p
+    }
+
+    private func stopHaptics() {
+        try? leftPlayer?.stop(atTime: CHHapticTimeImmediate)
+        try? rightPlayer?.stop(atTime: CHHapticTimeImmediate)
+        leftPlayer = nil
+        rightPlayer = nil
+        leftHapticEngine?.stop(completionHandler: nil)
+        rightHapticEngine?.stop(completionHandler: nil)
+        leftHapticEngine = nil
+        rightHapticEngine = nil
     }
 }

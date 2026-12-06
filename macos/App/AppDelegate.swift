@@ -618,12 +618,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case "file_received":
             if let name = ev["name"] as? String {
-                launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已接收文件：\(name)"])
+                let purpose = ev["purpose"] as? Int ?? 1
+                if purpose == 2, let path = ev["path"] as? String {
+                    clipboard?.applyRemoteFiles([path])
+                    launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已同步剪贴板文件，可直接 ⌘V 粘贴：\(name)"])
+                } else {
+                    launcher.emit(event: "notice", payload: ["kind": "ok", "text": "已接收文件：\(name)"])
+                }
             }
         case "file_sent":
             if let name = ev["name"] as? String, let ok = ev["ok"] as? Bool {
                 launcher.emit(event: "notice", payload: ["kind": ok ? "ok" : "error", "text": ok ? "已发送文件：\(name)" : "发送失败：\(name)"])
             }
+        case "gamepad_rumble":
+            let idx = UInt32(ev["index"] as? Int ?? 0)
+            let large = UInt32(ev["large_motor"] as? Int ?? 0)
+            let small = UInt32(ev["small_motor"] as? Int ?? 0)
+            gamepad?.rumble(index: idx, largeMotor: large, smallMotor: small)
         case "file_offer":
             if let tid = ev["transfer_id"] as? UInt64 {
                 session.requestClipboardFiles(transferId: tid, forPaste: false)

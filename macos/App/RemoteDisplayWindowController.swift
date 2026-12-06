@@ -95,6 +95,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var transportPref: String = "auto"
     var activeTransport: String = "udp"
     var swapCmdCtrl: Bool = false
+    var invertScroll: Bool = false
     var relativeMouse: Bool = false
     var keyboardGrabbed: Bool = false
     var soundMuted: Bool = false
@@ -424,7 +425,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         }
         root.onWheel = { [weak self] dx, dy in
             guard let self, self.controlling else { return }
-            self.session.sendWheel(dx: dx, dy: dy)
+            let sign: Int32 = self.invertScroll ? -1 : 1
+            self.session.sendWheel(dx: dx * sign, dy: dy * sign)
         }
         root.onFilesDropped = { [weak self] paths in
             self?.sendFilePaths(paths)
@@ -968,6 +970,15 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         swapItem.state = swapCmdCtrl ? .on : .off
         menu.addItem(swapItem)
 
+        let scrollItem = NSMenuItem(
+            title: "反转滚轮方向",
+            action: #selector(toggleInvertScroll),
+            keyEquivalent: ""
+        )
+        scrollItem.target = self
+        scrollItem.state = invertScroll ? .on : .off
+        menu.addItem(scrollItem)
+
         menu.addItem(.separator())
 
         let sasItem = NSMenuItem(
@@ -1136,6 +1147,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         swapCmdCtrl.toggle()
     }
 
+    @objc private func toggleInvertScroll() {
+        invertScroll.toggle()
+    }
+
     @objc private func toggleStatsPanel() {
         statsVisible.toggle()
         statsHudView.isHidden = !statsVisible
@@ -1295,8 +1310,25 @@ final class RemoteInputContainerView: NSView {
     override func mouseUp(with event: NSEvent) { onMouseButton?(1, false) }
     override func rightMouseDown(with event: NSEvent) { onMouseButton?(2, true) }
     override func rightMouseUp(with event: NSEvent) { onMouseButton?(2, false) }
-    override func otherMouseDown(with event: NSEvent) { onMouseButton?(UInt32(event.buttonNumber == 2 ? 3 : 4), true) }
-    override func otherMouseUp(with event: NSEvent) { onMouseButton?(UInt32(event.buttonNumber == 2 ? 3 : 4), false) }
+    override func otherMouseDown(with event: NSEvent) {
+        if let btn = Self.mapOtherMouseButton(event.buttonNumber) {
+            onMouseButton?(btn, true)
+        }
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        if let btn = Self.mapOtherMouseButton(event.buttonNumber) {
+            onMouseButton?(btn, false)
+        }
+    }
+
+    private static func mapOtherMouseButton(_ buttonNumber: Int) -> UInt32? {
+        switch buttonNumber {
+        case 2: return 3 // Middle
+        case 3: return 4 // X1 (Back)
+        case 4: return 5 // X2 (Forward)
+        default: return nil
+        }
+    }
 
     override func scrollWheel(with event: NSEvent) {
         let dx = Int32(event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 4.0 : 120.0))
