@@ -33,6 +33,9 @@ cp -R "$ROOT/../common/web/dist/"* "$APP_DIR/Contents/Resources/web/"
 cp "$ROOT/macos/Launchd/"*.plist "$APP_DIR/Contents/Resources/Launchd/"
 cp "$ROOT/macos/CupsBackend/nyaremote-pdf" "$APP_DIR/Contents/Resources/CupsBackend/"
 chmod +x "$APP_DIR/Contents/Resources/CupsBackend/nyaremote-pdf"
+if [ -f "$ROOT/macos/Resources/AppIcon.icns" ]; then
+    cp "$ROOT/macos/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -51,6 +54,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>${VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>NyaRemoteControl</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
