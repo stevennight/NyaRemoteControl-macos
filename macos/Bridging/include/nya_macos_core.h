@@ -152,6 +152,13 @@ void nya_session_set_display_setup(
 );
 void nya_session_set_bitrate_policy(NyaSessionHandle *session, const char *policy);
 void nya_session_set_transport(NyaSessionHandle *session, const char *transport);
+void nya_session_send_client_stats(
+    NyaSessionHandle *session,
+    float decode_ms_p50,
+    float render_ms_p50,
+    uint32_t frames_dropped,
+    uint32_t fps
+);
 void nya_session_set_clipboard_text(NyaSessionHandle *session, const char *utf8_text);
 void nya_session_set_clipboard_image_dib(NyaSessionHandle *session, const uint8_t *dib_data, size_t dib_len);
 void nya_session_offer_clipboard_files(NyaSessionHandle *session, const char *paths_json);

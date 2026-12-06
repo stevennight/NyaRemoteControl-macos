@@ -580,14 +580,61 @@ async fn run_once(
                                     }
                                 }
                                 _ => {
-                                    if let Ok(saved) = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |_| {}).await {
-                                        sh.emit(json!({
-                                            "type": "file_received",
-                                            "transfer_id": hdr.transfer_id,
-                                            "path": saved.to_string_lossy(),
-                                            "name": hdr.name,
-                                            "purpose": hdr.purpose,
-                                        }));
+                                    let mut done: u64 = 0;
+                                    let total = hdr.size;
+                                    let tid = hdr.transfer_id;
+                                    let name = hdr.name.clone();
+                                    let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+                                    let sh_p = sh.clone();
+                                    let res = files::receive_to_dir(&mut crx, &hdr, &dl_dir, |n| {
+                                        done = done.saturating_add(n);
+                                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                                            last_emit = std::time::Instant::now();
+                                            sh_p.emit(json!({
+                                                "type": "file_progress",
+                                                "transfer_id": tid,
+                                                "direction": "recv",
+                                                "name": name,
+                                                "done": done,
+                                                "total": total,
+                                                "finished": false,
+                                                "ok": true,
+                                            }));
+                                        }
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(saved) => {
+                                            sh.emit(json!({
+                                                "type": "file_progress",
+                                                "transfer_id": tid,
+                                                "direction": "recv",
+                                                "name": hdr.name,
+                                                "done": total,
+                                                "total": total,
+                                                "finished": true,
+                                                "ok": true,
+                                            }));
+                                            sh.emit(json!({
+                                                "type": "file_received",
+                                                "transfer_id": hdr.transfer_id,
+                                                "path": saved.to_string_lossy(),
+                                                "name": hdr.name,
+                                                "purpose": hdr.purpose,
+                                            }));
+                                        }
+                                        Err(_) => {
+                                            sh.emit(json!({
+                                                "type": "file_progress",
+                                                "transfer_id": tid,
+                                                "direction": "recv",
+                                                "name": hdr.name,
+                                                "done": done,
+                                                "total": total,
+                                                "finished": true,
+                                                "ok": false,
+                                            }));
+                                        }
                                     }
                                 }
                             }
@@ -631,6 +678,7 @@ async fn run_once(
                     datagram_type::AUDIO => sh.deliver_audio(dg.to_vec()),
                     datagram_type::VIDEO => {
                         if let Some(frame) = vrx.push(&dg) {
+                            sh.record_dgram_stats(vrx.take_stats());
                             sh.deliver_video(frame.slot as u32, frame.stream_id, frame.data);
                         }
                     }
@@ -728,6 +776,28 @@ async fn run_once(
                             };
                         }
                     }
+                    NetCmd::ClientStats {
+                        decode_ms_p50,
+                        render_ms_p50,
+                        frames_dropped,
+                        fps,
+                    } => {
+                        let ds = shared.take_dgram_stats();
+                        let _ = write_msg(
+                            &mut ctl_tx,
+                            &ctl(Msg::ClientStats(pb::ClientStats {
+                                decode_ms_p50,
+                                render_ms_p50,
+                                frames_dropped,
+                                fps,
+                                video_shards_received: ds.shards_received,
+                                video_shards_lost: ds.shards_lost,
+                                video_frames_recovered: ds.frames_recovered,
+                                video_frames_lost: ds.frames_lost,
+                            })),
+                        )
+                        .await;
+                    }
                     NetCmd::Input(ev) => {
                         let _ = write_msg(&mut input_tx, &ev).await;
                     }
@@ -788,16 +858,49 @@ async fn run_once(
                             let count = file_items.len() as u32;
                             for (idx, item) in file_items.into_iter().enumerate() {
                                 let name = item.abs.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                                let total = item.size;
                                 let hdr = pb::FileHeader {
                                     transfer_id: tid,
                                     name: name.clone(),
-                                    size: item.size,
+                                    size: total,
                                     purpose: pb::FilePurpose::Save as i32,
                                     index: idx as u32,
                                     count,
                                     path: item.rel,
                                 };
-                                let ok = fl.send_file(hdr, &item.abs, None, |_| {}).await.is_ok();
+                                let mut done: u64 = 0;
+                                let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
+                                let sh_p = sh.clone();
+                                let name_p = name.clone();
+                                let ok = fl
+                                    .send_file(hdr, &item.abs, None, |n| {
+                                        done = done.saturating_add(n);
+                                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                                            last_emit = std::time::Instant::now();
+                                            sh_p.emit(json!({
+                                                "type": "file_progress",
+                                                "transfer_id": tid,
+                                                "direction": "send",
+                                                "name": name_p,
+                                                "done": done,
+                                                "total": total,
+                                                "finished": false,
+                                                "ok": true,
+                                            }));
+                                        }
+                                    })
+                                    .await
+                                    .is_ok();
+                                sh.emit(json!({
+                                    "type": "file_progress",
+                                    "transfer_id": tid,
+                                    "direction": "send",
+                                    "name": name,
+                                    "done": if ok { total } else { done },
+                                    "total": total,
+                                    "finished": true,
+                                    "ok": ok,
+                                }));
                                 sh.emit(json!({ "type": "file_sent", "transfer_id": tid, "name": name, "ok": ok }));
                             }
                         });

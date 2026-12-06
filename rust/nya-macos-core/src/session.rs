@@ -108,6 +108,12 @@ pub enum NetCmd {
     },
     SetBitratePolicy(String),
     SetTransport(String),
+    ClientStats {
+        decode_ms_p50: f32,
+        render_ms_p50: f32,
+        frames_dropped: u32,
+        fps: u32,
+    },
     Mic(Vec<u8>),
     SendImage(Vec<u8>),
     SendFiles(Vec<PathBuf>),
@@ -150,10 +156,24 @@ pub struct Shared {
     verify_reply: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
     pub shares: Mutex<Arc<nya_transport::folders::Shares>>,
     pub pending_offers: Mutex<HashMap<u64, Vec<nya_transport::files::Item>>>,
+    dgram_stats: Mutex<nya_transport::videodgram::DgramStats>,
     next_transfer_id: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
+    pub fn record_dgram_stats(&self, s: nya_transport::videodgram::DgramStats) {
+        let mut g = self.dgram_stats.lock().unwrap();
+        g.shards_received = g.shards_received.saturating_add(s.shards_received);
+        g.shards_lost = g.shards_lost.saturating_add(s.shards_lost);
+        g.frames_completed = g.frames_completed.saturating_add(s.frames_completed);
+        g.frames_recovered = g.frames_recovered.saturating_add(s.frames_recovered);
+        g.frames_lost = g.frames_lost.saturating_add(s.frames_lost);
+    }
+
+    pub fn take_dgram_stats(&self) -> nya_transport::videodgram::DgramStats {
+        std::mem::take(&mut *self.dgram_stats.lock().unwrap())
+    }
+
     pub fn alloc_transfer_id(&self) -> u64 {
         self.next_transfer_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
@@ -268,6 +288,7 @@ impl Session {
             verify_reply: Mutex::new(None),
             shares: Mutex::new(Arc::new(initial_shares)),
             pending_offers: Mutex::new(HashMap::new()),
+            dgram_stats: Mutex::new(nya_transport::videodgram::DgramStats::default()),
             next_transfer_id: std::sync::atomic::AtomicU64::new(1),
         });
 

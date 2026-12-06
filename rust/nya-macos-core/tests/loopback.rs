@@ -162,8 +162,12 @@ fn quic_loopback_pairing_video_and_clipboard() {
             .await
             .unwrap();
 
-            // Wait for Bye or drop
-            let _ = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await;
+            // Wait for Bye or drop (ignore Ping/ClientStats)
+            while let Ok(Some(m)) = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN).await {
+                if matches!(m.msg, Some(Msg::Bye(_))) {
+                    break;
+                }
+            }
         });
         (addr, h)
     });

@@ -205,6 +205,12 @@ public final class NyaSessionClient {
         transport.withCString { nya_session_set_transport(h, $0) }
     }
 
+    public func sendClientStats(decodeMsP50: Float, renderMsP50: Float, framesDropped: UInt32, fps: UInt32) {
+        if let h = handle {
+            nya_session_send_client_stats(h, decodeMsP50, renderMsP50, framesDropped, fps)
+        }
+    }
+
     public func setClipboardText(_ text: String) {
         guard let h = handle else { return }
         text.withCString { nya_session_set_clipboard_text(h, $0) }

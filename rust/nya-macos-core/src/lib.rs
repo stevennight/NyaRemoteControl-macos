@@ -445,6 +445,25 @@ pub extern "C" fn nya_session_set_transport(session: *mut Session, transport: *c
 }
 
 #[no_mangle]
+pub extern "C" fn nya_session_send_client_stats(
+    session: *mut Session,
+    decode_ms_p50: f32,
+    render_ms_p50: f32,
+    frames_dropped: u32,
+    fps: u32,
+) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::ClientStats {
+            decode_ms_p50,
+            render_ms_p50,
+            frames_dropped,
+            fps,
+        });
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nya_session_set_clipboard_text(session: *mut Session, utf8_text: *const c_char) {
     if session.is_null() {
         return;
