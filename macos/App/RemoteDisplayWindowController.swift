@@ -105,6 +105,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var activeTransport: String = "udp"
     var swapCmdCtrl: Bool = false
     var invertScroll: Bool = false
+    var localImeEnabled: Bool = false
     var relativeMouse: Bool = false
     var keyboardGrabbed: Bool = false
     var soundMuted: Bool = false
@@ -476,6 +477,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
                 self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
             }
         }
+        root.onTextInput = { [weak self] text in
+            guard let self, self.controlling, !text.isEmpty else { return }
+            self.session.sendText(text)
+        }
         root.onMouseMove = { [weak self] pt, dx, dy in
             guard let self else { return }
             self.handleTopEdgeHover(pointInRoot: pt)
@@ -721,7 +726,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         finished: Bool,
         ok: Bool
     ) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             self.transferHideTimer?.invalidate()
             self.activeTransferId = transferId
             self.transferHudView.isHidden = false
@@ -1099,6 +1105,15 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         scrollItem.state = invertScroll ? .on : .off
         menu.addItem(scrollItem)
 
+        let imeItem = NSMenuItem(
+            title: "本机输入法直传（Mac IME）",
+            action: #selector(toggleLocalIme),
+            keyEquivalent: ""
+        )
+        imeItem.target = self
+        imeItem.state = localImeEnabled ? .on : .off
+        menu.addItem(imeItem)
+
         menu.addItem(.separator())
 
         let sasItem = NSMenuItem(
@@ -1312,6 +1327,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         invertScroll.toggle()
     }
 
+    @objc private func toggleLocalIme() {
+        localImeEnabled.toggle()
+        rootView.localImeEnabled = localImeEnabled
+        if !localImeEnabled {
+            rootView.unmarkText()
+        }
+    }
+
     @objc private func toggleStatsPanel() {
         statsVisible.toggle()
         statsHudView.isHidden = !statsVisible
@@ -1458,14 +1481,23 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     }
 }
 
-/// Captures keyboard, mouse, scroll, session hotkeys, and drag-and-drop file events over the video view.
-final class RemoteInputContainerView: NSView {
+/// Captures keyboard, optional macOS IME (`NSTextInputClient`), mouse, scroll,
+/// session hotkeys, and drag-and-drop file events over the video view.
+final class RemoteInputContainerView: NSView, NSTextInputClient {
     var onHotkey: ((UInt16) -> Bool)?
     var onKeyEvent: ((UInt16, Bool) -> Void)?
+    var onTextInput: ((String) -> Void)?
     var onMouseMove: ((NSPoint, CGFloat, CGFloat) -> Void)?
     var onMouseButton: ((UInt32, Bool) -> Void)?
     var onWheel: ((Int32, Int32) -> Void)?
     var onFilesDropped: (([String]) -> Void)?
+    var localImeEnabled: Bool = false
+
+    private var markedString = NSMutableAttributedString()
+    private var markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+    private var selectedRangeStorage = NSRange(location: 0, length: 0)
+    private var lastImeKeyCode: UInt16?
+    private var imeHandledCurrentKey = false
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -1481,10 +1513,90 @@ final class RemoteInputContainerView: NSView {
         if mods == [.control, .option, .shift], onHotkey?(event.keyCode) == true {
             return
         }
+        if localImeEnabled {
+            let hasShortcutMod = !event.modifierFlags.intersection([.command, .control]).isEmpty
+            if !hasShortcutMod {
+                lastImeKeyCode = event.keyCode
+                imeHandledCurrentKey = false
+                interpretKeyEvents([event])
+                if imeHandledCurrentKey || hasMarkedText() {
+                    return
+                }
+            }
+        }
         onKeyEvent?(event.keyCode, true)
     }
 
-    override func keyUp(with event: NSEvent) { onKeyEvent?(event.keyCode, false) }
+    override func keyUp(with event: NSEvent) {
+        if localImeEnabled && hasMarkedText() {
+            return
+        }
+        onKeyEvent?(event.keyCode, false)
+    }
+
+    // MARK: - NSTextInputClient (macOS IME direct text input)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text: String
+        if let attr = string as? NSAttributedString {
+            text = attr.string
+        } else if let s = string as? String {
+            text = s
+        } else {
+            return
+        }
+        unmarkText()
+        if !text.isEmpty {
+            imeHandledCurrentKey = true
+            onTextInput?(text)
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if let attr = string as? NSAttributedString {
+            markedString = NSMutableAttributedString(attributedString: attr)
+        } else if let s = string as? String {
+            markedString = NSMutableAttributedString(string: s)
+        }
+        if markedString.length > 0 {
+            markedRangeStorage = NSRange(location: 0, length: markedString.length)
+            selectedRangeStorage = selectedRange
+            imeHandledCurrentKey = true
+        } else {
+            unmarkText()
+        }
+    }
+
+    func unmarkText() {
+        markedString = NSMutableAttributedString()
+        markedRangeStorage = NSRange(location: NSNotFound, length: 0)
+        selectedRangeStorage = NSRange(location: 0, length: 0)
+    }
+
+    func selectedRange() -> NSRange { selectedRangeStorage }
+    func markedRange() -> NSRange { markedRangeStorage }
+    func hasMarkedText() -> Bool { markedRangeStorage.location != NSNotFound && markedRangeStorage.length > 0 }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let win = window else { return .zero }
+        let localPt = NSPoint(x: bounds.midX - 60, y: 80)
+        let winPt = convert(localPt, to: nil)
+        let screenPt = win.convertPoint(toScreen: winPt)
+        return NSRect(origin: screenPt, size: NSSize(width: 120, height: 24))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int { 0 }
+
+    override func doCommand(by selector: Selector) {
+        // Non-character command keys (Enter, Backspace, Tab, Arrows, Esc) fall back to physical scancodes.
+        imeHandledCurrentKey = false
+    }
     override func flagsChanged(with event: NSEvent) {
         let down: Bool
         switch event.keyCode {
