@@ -24,6 +24,8 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFoundation"),
             ]
         ),
         .executableTarget(
@@ -73,6 +75,8 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("Security"),
             ]
         ),

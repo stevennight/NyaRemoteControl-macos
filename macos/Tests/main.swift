@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import VideoToolbox
 import CoreMedia
 import CoreVideo
@@ -154,4 +155,46 @@ func verifyVideoToolboxRoundTrip(codecType: CMVideoCodecType, nyaCodecId: UInt32
 verifyVideoToolboxRoundTrip(codecType: kCMVideoCodecType_H264, nyaCodecId: 1, label: "H264")
 verifyVideoToolboxRoundTrip(codecType: kCMVideoCodecType_HEVC, nyaCodecId: 2, label: "HEVC")
 
-print("All 6 Swift NyaMacCore tests passed.")
+// 6. Real 48 kHz stereo 10 ms (480-frame) Opus encode -> decode roundtrip via AudioToolbox
+func verifyOpus10msRoundTrip() {
+    let codec = OpusCodec()
+    expect(codec.opusFormat != nil, "Opus AVAudioFormat should be supported on macOS")
+
+    // Feed 5 x 10ms frames of a 440 Hz sine wave (Opus has ~2.5-6.5ms algorithmic delay)
+    var maxPeak: Float = 0
+    var decodedFramesTotal: UInt32 = 0
+    for f in 0..<6 {
+        let pcm = AVAudioPCMBuffer(pcmFormat: codec.pcmFormat, frameCapacity: OpusCodec.framesPerPacket)!
+        pcm.frameLength = OpusCodec.framesPerPacket
+        let l = pcm.floatChannelData![0]
+        let r = pcm.floatChannelData![1]
+        for i in 0..<Int(OpusCodec.framesPerPacket) {
+            let t = Double(f * Int(OpusCodec.framesPerPacket) + i) / OpusCodec.sampleRate
+            let sample = Float(sin(2.0 * Double.pi * 440.0 * t) * 0.5)
+            l[i] = sample
+            r[i] = sample
+        }
+        guard let pkt = codec.encode(pcmBuffer: pcm) else {
+            expect(false, "Opus 10ms encode returned nil at frame \(f)")
+            return
+        }
+        let detected = OpusCodec.packetFrameCount(opusPacket: pkt)
+        expect(detected == 480, "Expected 480 frames/packet from TOC, got \(detected)")
+        guard let outPcm = codec.decode(opusPacket: pkt) else {
+            expect(false, "Opus 10ms decode returned nil at frame \(f)")
+            return
+        }
+        decodedFramesTotal += outPcm.frameLength
+        let outL = outPcm.floatChannelData![0]
+        for i in 0..<Int(outPcm.frameLength) {
+            maxPeak = max(maxPeak, abs(outL[i]))
+        }
+    }
+    expect(decodedFramesTotal >= 5 * 480, "Expected at least 2400 decoded frames (allowing 120-sample Opus pre-skip), got \(decodedFramesTotal)")
+    expect(maxPeak > 0.1, "Decoded PCM peak \(maxPeak) too low (expected audible sine wave)")
+    print(String(format: "PASS testOpus10msRoundTrip: %u frames, peak=%.3f", decodedFramesTotal, maxPeak))
+}
+
+verifyOpus10msRoundTrip()
+
+print("All 7 Swift NyaMacCore tests passed.")
