@@ -31,8 +31,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentDisplays: [RemoteDisplayItem] = []
     private var currentVirtualDisplayAvailable: Bool = false
     private var currentMicDevice: String = ""
+    private var currentSharedFolders: [[String: Any]] = []
+    private var currentFolderMountNote: String = ""
     private var pendingOpenNewVirtualWindow: Bool = false
     private var virtualResizeTimer: Timer?
+    private var clientStatsTimer: Timer?
+    private var decodedFramesThisSec: UInt32 = 0
+    private var lastDecodeMs: Float = 0
+    private var statsLock = NSLock()
     private var lastSentVirtualSize: (UInt32, UInt32) = (0, 0)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -256,6 +262,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.currentDisplays = []
         self.currentVirtualDisplayAvailable = false
         self.currentMicDevice = ""
+        self.currentSharedFolders = settingsDict["shared_folders"] as? [[String: Any]] ?? []
+        self.currentFolderMountNote = ""
         self.pendingOpenNewVirtualWindow = false
         launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
 
@@ -314,6 +322,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gp.start()
             self.gamepad = gp
 
+            self.clientStatsTimer?.invalidate()
+            self.clientStatsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                self.statsLock.lock()
+                let fps = self.decodedFramesThisSec
+                let decMs = self.lastDecodeMs
+                self.decodedFramesThisSec = 0
+                self.statsLock.unlock()
+                session.sendClientStats(decodeMsP50: decMs, renderMsP50: 0.5, framesDropped: 0, fps: fps)
+            }
+
             startSessionLoops(session: session, address: targetAddr, swapCmdCtrl: swapCmdCtrl)
         } catch {
             launcher.emit(event: "connect", payload: ["phase": "idle"])
@@ -340,6 +359,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             virtualDisplayAvailable: currentVirtualDisplayAvailable,
             micDevice: currentMicDevice
         )
+        win.sharedFolders = currentSharedFolders
+        win.folderMountNote = currentFolderMountNote
         win.updateTransport(currentActiveTransport)
         win.onDisconnect = { [weak self] in self?.stopSession() }
         win.onSoundMuteToggle = { [weak self] muted in
@@ -405,6 +426,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.onTakeControl = { [weak session] kick in
             session?.takeControl(kick: kick)
         }
+        win.onUpdateSharedFolders = { [weak self, weak session] folders in
+            guard let self, let session else { return }
+            self.currentSharedFolders = folders
+            for (_, w) in self.displayWindows { w.sharedFolders = folders }
+            if let data = try? JSONSerialization.data(withJSONObject: folders),
+               let json = String(data: data, encoding: .utf8) {
+                session.updateSharedFolders(json: json)
+            }
+        }
         if slot == 0 {
             win.onWindowBackingSizeChanged = { [weak self, weak session] w, h in
                 guard let self, let session, self.currentVdCount > 0 else { return }
@@ -429,10 +459,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dec.onError = { msg in
             NSLog("[NyaVideo slot=%u] decode error: %@", slot, msg)
         }
-        dec.onFrameDecoded = { [weak win] pb, hdr in
+        dec.onFrameDecoded = { [weak self, weak win] pb, hdr in
             if !loggedFirstDecode {
                 loggedFirstDecode = true
                 NSLog("[NyaVideo slot=%u] first frame decoded: %dx%d hdr=%d", slot, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), hdr ? 1 : 0)
+            }
+            if let self {
+                self.statsLock.lock()
+                self.decodedFramesThisSec += 1
+                self.statsLock.unlock()
             }
             win?.videoView.present(pixelBuffer: pb, hdr: hdr)
         }
@@ -475,7 +510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let payload = buf.prefix(Int(rc))
                 if let dec = self?.decoders[meta.slot] {
+                    let t0 = CFAbsoluteTimeGetCurrent()
                     dec.decode(payload: Data(payload), codec: meta.codec, chroma: meta.chroma, hdr: meta.hdr)
+                    let elapsedMs = Float((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    if let self {
+                        self.statsLock.lock()
+                        self.lastDecodeMs = elapsedMs
+                        self.statsLock.unlock()
+                    }
                 }
             }
         }
@@ -616,6 +658,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let path = ev["path"] as? String {
                 PrintHandler.handle(pdfUrl: URL(fileURLWithPath: path), mode: currentPrintMode)
             }
+        case "file_progress":
+            let tid = (ev["transfer_id"] as? NSNumber)?.uint64Value ?? 0
+            let dir = ev["direction"] as? String ?? "recv"
+            let name = ev["name"] as? String ?? "文件"
+            let done = (ev["done"] as? NSNumber)?.uint64Value ?? 0
+            let total = (ev["total"] as? NSNumber)?.uint64Value ?? 0
+            let finished = ev["finished"] as? Bool ?? false
+            let ok = ev["ok"] as? Bool ?? true
+            displayWindows[0]?.updateFileProgress(
+                transferId: tid,
+                direction: dir,
+                name: name,
+                done: done,
+                total: total,
+                finished: finished,
+                ok: ok
+            )
+        case "folder_mount_status":
+            let mounted = ev["mounted"] as? Bool ?? false
+            let mp = ev["mount_point"] as? String ?? ""
+            let msg = ev["message"] as? String ?? ""
+            let note = mounted ? "已挂载至 \(mp)" : (msg.isEmpty ? "未挂载" : msg)
+            self.currentFolderMountNote = note
+            for (_, w) in displayWindows { w.folderMountNote = note }
         case "file_received":
             if let name = ev["name"] as? String {
                 let purpose = ev["purpose"] as? Int ?? 1
@@ -741,6 +807,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         virtualResizeTimer?.invalidate()
         virtualResizeTimer = nil
+        clientStatsTimer?.invalidate()
+        clientStatsTimer = nil
         lastSentVirtualSize = (0, 0)
 
         clipboard?.stop(); clipboard = nil

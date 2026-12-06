@@ -77,6 +77,15 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private let reconnectBannerView: NSVisualEffectView
     private let reconnectLabel: NSTextField
 
+    // Bottom-right File Transfer Progress HUD
+    private let transferHudView: NSVisualEffectView
+    private let transferTitleLabel: NSTextField
+    private let transferDetailLabel: NSTextField
+    private let transferProgressBar: NSProgressIndicator
+    private let transferCancelBtn: NSButton
+    private var activeTransferId: UInt64 = 0
+    private var transferHideTimer: Timer?
+
     private var toolbarPinned: Bool = false
     private var isMenuOpen: Bool = false
     private var collapseTimer: Timer?
@@ -102,6 +111,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var micEnabled: Bool = false
     var statsVisible: Bool = false
     var controlling: Bool = true
+    var sharedFolders: [[String: Any]] = []
+    var folderMountNote: String = ""
     var stats = RemoteStreamStats()
 
     // Callbacks wired by AppDelegate
@@ -114,6 +125,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var onStatsVisibilityChanged: ((Bool) -> Void)?
     var onWindowBackingSizeChanged: ((UInt32, UInt32) -> Void)?
     var onTakeControl: ((Bool) -> Void)?
+    var onUpdateSharedFolders: (([[String: Any]]) -> Void)?
     var onDisconnect: (() -> Void)?
 
     init(
@@ -265,6 +277,39 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.reconnectLabel.font = .systemFont(ofSize: 12, weight: .medium)
         self.reconnectLabel.textColor = .white
 
+        // File Transfer Progress HUD (bottom-right)
+        self.transferHudView = NSVisualEffectView()
+        self.transferHudView.translatesAutoresizingMaskIntoConstraints = false
+        self.transferHudView.material = .hudWindow
+        self.transferHudView.blendingMode = .withinWindow
+        self.transferHudView.state = .active
+        self.transferHudView.appearance = darkAppearance
+        self.transferHudView.wantsLayer = true
+        self.transferHudView.layer?.cornerRadius = 10
+        self.transferHudView.layer?.borderWidth = 0.5
+        self.transferHudView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
+        self.transferHudView.isHidden = true
+
+        self.transferTitleLabel = NSTextField(labelWithString: "")
+        self.transferTitleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        self.transferTitleLabel.textColor = .white
+        self.transferTitleLabel.lineBreakMode = .byTruncatingMiddle
+
+        self.transferDetailLabel = NSTextField(labelWithString: "")
+        self.transferDetailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        self.transferDetailLabel.textColor = NSColor(white: 0.78, alpha: 1.0)
+
+        self.transferProgressBar = NSProgressIndicator()
+        self.transferProgressBar.translatesAutoresizingMaskIntoConstraints = false
+        self.transferProgressBar.style = .bar
+        self.transferProgressBar.isIndeterminate = false
+        self.transferProgressBar.minValue = 0
+        self.transferProgressBar.maxValue = 100
+        self.transferProgressBar.doubleValue = 0
+
+        self.transferCancelBtn = Self.makeHudButton("取消")
+        self.transferCancelBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.45, alpha: 1.0)
+
         super.init(window: win)
         win.delegate = self
 
@@ -289,6 +334,8 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.takeControlBtn.action = #selector(takeControlClicked)
         self.kickControlBtn.target = self
         self.kickControlBtn.action = #selector(kickControlClicked)
+        self.transferCancelBtn.target = self
+        self.transferCancelBtn.action = #selector(cancelActiveTransfer)
 
         // Assemble collapsed pill
         pillView.addSubview(pillButton)
@@ -384,6 +431,34 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         NSLayoutConstraint.activate([
             reconnectBannerView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             reconnectBannerView.topAnchor.constraint(equalTo: root.topAnchor, constant: 96),
+        ])
+
+        // Assemble Transfer Progress HUD
+        let transferTopRow = NSStackView(views: [transferTitleLabel, transferCancelBtn])
+        transferTopRow.orientation = .horizontal
+        transferTopRow.alignment = .centerY
+        transferTopRow.spacing = 8
+
+        let transferStack = NSStackView(views: [transferTopRow, transferProgressBar, transferDetailLabel])
+        transferStack.translatesAutoresizingMaskIntoConstraints = false
+        transferStack.orientation = .vertical
+        transferStack.alignment = .leading
+        transferStack.spacing = 6
+        transferStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        transferHudView.addSubview(transferStack)
+        NSLayoutConstraint.activate([
+            transferStack.leadingAnchor.constraint(equalTo: transferHudView.leadingAnchor),
+            transferStack.trailingAnchor.constraint(equalTo: transferHudView.trailingAnchor),
+            transferStack.topAnchor.constraint(equalTo: transferHudView.topAnchor),
+            transferStack.bottomAnchor.constraint(equalTo: transferHudView.bottomAnchor),
+            transferTopRow.widthAnchor.constraint(equalToConstant: 266),
+            transferProgressBar.widthAnchor.constraint(equalToConstant: 266),
+        ])
+        root.addSubview(transferHudView)
+        NSLayoutConstraint.activate([
+            transferHudView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            transferHudView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            transferHudView.widthAnchor.constraint(equalToConstant: 290),
         ])
 
         // Start expanded for 3 seconds so the user sees the toolbar, then auto-hide into the pill.
@@ -635,6 +710,51 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
                 self.reconnectBannerView.isHidden = false
             }
         }
+    }
+
+    func updateFileProgress(
+        transferId: UInt64,
+        direction: String,
+        name: String,
+        done: UInt64,
+        total: UInt64,
+        finished: Bool,
+        ok: Bool
+    ) {
+        DispatchQueue.main.async {
+            self.transferHideTimer?.invalidate()
+            self.activeTransferId = transferId
+            self.transferHudView.isHidden = false
+            let verb = direction == "send" ? "发送" : "接收"
+            let pct = total > 0 ? min(100.0, Double(done) * 100.0 / Double(total)) : (finished ? 100.0 : 0.0)
+            self.transferProgressBar.doubleValue = pct
+            if finished {
+                self.transferTitleLabel.stringValue = ok ? "已\(verb)：\(name)" : "\(verb)中断：\(name)"
+                self.transferCancelBtn.isHidden = true
+                self.transferDetailLabel.stringValue = Self.formatByteSize(done)
+                self.transferHideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+                    self?.transferHudView.isHidden = true
+                }
+            } else {
+                self.transferTitleLabel.stringValue = "正在\(verb)：\(name)"
+                self.transferCancelBtn.isHidden = false
+                self.transferDetailLabel.stringValue = String(
+                    format: "%@ / %@ (%.0f%%)",
+                    Self.formatByteSize(done),
+                    Self.formatByteSize(total),
+                    pct
+                )
+            }
+        }
+    }
+
+    private static func formatByteSize(_ bytes: UInt64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024.0 { return String(format: "%.1f KB", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024.0 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.2f GB", mb / 1024.0)
     }
 
     private func refreshBadges() {
@@ -999,6 +1119,47 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         sendFileItem.target = self
         menu.addItem(sendFileItem)
 
+        let shareItem = NSMenuItem(
+            title: sharedFolders.isEmpty ? "共享文件夹…" : "共享文件夹（\(sharedFolders.count) 个）",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let shareSub = NSMenu(title: "共享文件夹")
+        if !folderMountNote.isEmpty {
+            let statusItem = NSMenuItem(title: folderMountNote, action: nil, keyEquivalent: "")
+            statusItem.isEnabled = false
+            shareSub.addItem(statusItem)
+            shareSub.addItem(.separator())
+        }
+        for (idx, f) in sharedFolders.enumerated() {
+            let name = f["name"] as? String ?? "folder"
+            let ro = f["read_only"] as? Bool ?? false
+            let mi = NSMenuItem(
+                title: "移除：\(name)\(ro ? "（只读）" : "")",
+                action: #selector(removeSharedFolder(_:)),
+                keyEquivalent: ""
+            )
+            mi.target = self
+            mi.tag = idx
+            shareSub.addItem(mi)
+        }
+        if !sharedFolders.isEmpty {
+            shareSub.addItem(.separator())
+        }
+        let addRw = NSMenuItem(title: "＋ 共享本机文件夹（读写）…", action: #selector(addSharedFolderRW), keyEquivalent: "")
+        addRw.target = self
+        shareSub.addItem(addRw)
+        let addRo = NSMenuItem(title: "＋ 共享本机文件夹（只读）…", action: #selector(addSharedFolderRO), keyEquivalent: "")
+        addRo.target = self
+        shareSub.addItem(addRo)
+        if !sharedFolders.isEmpty {
+            let clearAll = NSMenuItem(title: "取消全部共享", action: #selector(clearSharedFolders), keyEquivalent: "")
+            clearAll.target = self
+            shareSub.addItem(clearAll)
+        }
+        shareItem.submenu = shareSub
+        menu.addItem(shareItem)
+
         let statsItem = NSMenuItem(
             title: "统计信息面板  ⌃⌥⇧S",
             action: #selector(toggleStatsPanel),
@@ -1168,6 +1329,44 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         onTakeControl?(true)
     }
 
+    @objc private func cancelActiveTransfer() {
+        if activeTransferId > 0 {
+            session.cancelTransfer(activeTransferId)
+        }
+        transferHudView.isHidden = true
+    }
+
+    @objc private func addSharedFolderRW() { pickSharedFolder(readOnly: false) }
+    @objc private func addSharedFolderRO() { pickSharedFolder(readOnly: true) }
+
+    private func pickSharedFolder(readOnly: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = readOnly ? "只读共享" : "读写共享"
+        if panel.runModal() == .OK, let url = panel.url {
+            var next = sharedFolders
+            let name = url.lastPathComponent.isEmpty ? "MacFolder" : url.lastPathComponent
+            next.removeAll { ($0["name"] as? String) == name }
+            next.append(["name": name, "path": url.path, "read_only": readOnly])
+            sharedFolders = next
+            onUpdateSharedFolders?(next)
+        }
+    }
+
+    @objc private func removeSharedFolder(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0, idx < sharedFolders.count else { return }
+        sharedFolders.remove(at: idx)
+        onUpdateSharedFolders?(sharedFolders)
+    }
+
+    @objc private func clearSharedFolders() {
+        sharedFolders.removeAll()
+        onUpdateSharedFolders?([])
+    }
+
     @objc private func menuTogglePin() {
         toggleToolbarPin()
     }
@@ -1244,6 +1443,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     func windowWillClose(_ notification: Notification) {
         collapseTimer?.invalidate()
+        transferHideTimer?.invalidate()
         keyboardGrabber.stop()
         if relativeMouse {
             CGAssociateMouseAndMouseCursorPosition(1)
