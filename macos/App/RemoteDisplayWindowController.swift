@@ -7,35 +7,124 @@ struct RemoteDisplayItem {
     let name: String
     let width: Int
     let height: Int
+    let refreshHz: Int
     let primary: Bool
+    let hdr: Bool
+    let isVirtual: Bool
+    let virtualIndex: UInt32
+}
+
+struct RemoteStreamStats {
+    var fps: Int = 0
+    var bitrateKbps: Int = 0
+    var targetKbps: Int = 0
+    var encodeMsP50: Double = 0
+    var encodeMsP99: Double = 0
+    var captureMsP50: Double = 0
+    var rttMs: Double = 0
+    var lossPct: Double = 0
+    var fecPercent: Int = 0
+    var captureNote: String = ""
+    var width: Int = 0
+    var height: Int = 0
+    var encoderName: String = ""
+    var codecName: String = ""
+    var hdr: Bool = false
+    var transport: String = "udp"
 }
 
 /// One remote display window (one per active display `slot`), hosting:
 /// - `MetalVideoView` for zero-copy aspect-ratio-preserving HDR/SDR rendering
-/// - Floating top toolbar (display switcher, mode, relative mouse, mic, send file, Ctrl+Alt+Del, fullscreen, disconnect)
+/// - Auto-hide / pinnable top pill & dark HUD toolbar with full Windows-parity menus:
+///   Display / Virtual Screen / Privacy Screen, Mode / Bitrate Policy / Transport,
+///   Sound Mute, Mic, Keyboard Grab, Mouse Lock, File Send, Ctrl+Alt+Del, Fullscreen, Disconnect
 /// - Remote cursor shape rendering (`NSCursor`)
 /// - `Ctrl+Option+Shift+...` session hotkeys & drag-and-drop file upload
-final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate {
+final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate, NSMenuDelegate {
     let slot: UInt32
     let videoView: MetalVideoView
     private let session: NyaSessionClient
-    private let toolbarPanel: NSVisualEffectView
-    private let titleLabel: NSTextField
-    private let statsLabel: NSTextField
-    private let displayPopup: NSPopUpButton
-    private let micButton: NSButton
-    private var displays: [RemoteDisplayItem] = []
+    private let hostTitle: String
+    private let rootView: RemoteInputContainerView
+    private let keyboardGrabber = KeyboardGrabber()
+
+    // Collapsed top pill (auto-hide mode)
+    private let pillView: NSVisualEffectView
+    private let pillButton: NSButton
+
+    // Expanded HUD toolbar
+    private let toolbarView: NSVisualEffectView
+    private let hostBadgeLabel: NSTextField
+    private let displayMenuBtn: NSButton
+    private let pictureMenuBtn: NSButton
+    private let soundBtn: NSButton
+    private let micBtn: NSButton
+    private let inputMenuBtn: NSButton
+    private let moreMenuBtn: NSButton
+    private let disconnectBtn: NSButton
+
+    private var toolbarPinned: Bool = false
+    private var isMenuOpen: Bool = false
+    private var collapseTimer: Timer?
     private var cursorCache: [UInt32: NSCursor] = [:]
+
+    // Session & display state
+    var displays: [RemoteDisplayItem] = []
+    var activeDisplayId: UInt32 = 0
+    var virtualDisplayAvailable: Bool = false
+    var micDevice: String = ""
+    var vdCount: UInt32 = 0
+    var physicalOff: Bool = false
+    var blockInput: Bool = false
+    var isGameMode: Bool = false
+    var bitratePolicy: String = "auto"
+    var transportPref: String = "auto"
+    var activeTransport: String = "udp"
     var swapCmdCtrl: Bool = false
     var relativeMouse: Bool = false
+    var keyboardGrabbed: Bool = false
+    var soundMuted: Bool = false
     var micEnabled: Bool = false
+    var statsVisible: Bool = false
+    var controlling: Bool = true
+    var stats = RemoteStreamStats()
+
+    // Callbacks wired by AppDelegate
+    var onSoundMuteToggle: ((Bool) -> Void)?
     var onMicToggle: ((Bool) -> Void)?
+    var onDisplaySetupChanged: ((UInt32, Bool, Bool, UInt32, UInt32) -> Void)?
+    var onOpenNewWindow: ((UInt32) -> Void)?
+    var onCreateVirtualAndOpenWindow: (() -> Void)?
+    var onTransportChanged: ((String) -> Void)?
+    var onStatsVisibilityChanged: ((Bool) -> Void)?
+    var onWindowBackingSizeChanged: ((UInt32, UInt32) -> Void)?
+    var onTakeControl: ((Bool) -> Void)?
     var onDisconnect: (() -> Void)?
 
-    init(slot: UInt32, hostTitle: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
+    init(
+        slot: UInt32,
+        hostTitle: String,
+        session: NyaSessionClient,
+        swapCmdCtrl: Bool,
+        initialMode: String = "office",
+        initialBitratePolicy: String = "auto",
+        initialTransport: String = "auto",
+        initialSoundMuted: Bool = false,
+        initialVdCount: UInt32 = 0,
+        initialPhysicalOff: Bool = false,
+        initialBlockInput: Bool = false
+    ) {
         self.slot = slot
+        self.hostTitle = hostTitle
         self.session = session
         self.swapCmdCtrl = swapCmdCtrl
+        self.isGameMode = (initialMode == "game")
+        self.bitratePolicy = initialBitratePolicy
+        self.transportPref = initialTransport
+        self.soundMuted = initialSoundMuted
+        self.vdCount = initialVdCount
+        self.physicalOff = initialPhysicalOff
+        self.blockInput = initialBlockInput
 
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 760),
@@ -47,78 +136,149 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         win.center()
         win.acceptsMouseMovedEvents = true
         win.collectionBehavior = [.fullScreenPrimary]
+        win.backgroundColor = .black
 
         let root = RemoteInputContainerView(frame: win.contentView!.bounds)
         root.autoresizingMask = [.width, .height]
         win.contentView = root
+        self.rootView = root
 
         self.videoView = MetalVideoView(frame: root.bounds)
         self.videoView.autoresizingMask = [.width, .height]
         root.addSubview(self.videoView)
 
-        // Floating pill toolbar at top center
-        self.toolbarPanel = NSVisualEffectView(frame: NSRect(x: 200, y: 716, width: 880, height: 36))
-        self.toolbarPanel.material = .hudWindow
-        self.toolbarPanel.blendingMode = .withinWindow
-        self.toolbarPanel.wantsLayer = true
-        self.toolbarPanel.layer?.cornerRadius = 10
-        self.toolbarPanel.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin]
+        let darkAppearance = NSAppearance(named: .darkAqua)
 
-        self.titleLabel = NSTextField(labelWithString: hostTitle)
-        self.titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        self.titleLabel.textColor = .labelColor
+        // Collapsed top-center pill
+        self.pillView = NSVisualEffectView()
+        self.pillView.translatesAutoresizingMaskIntoConstraints = false
+        self.pillView.material = .hudWindow
+        self.pillView.blendingMode = .withinWindow
+        self.pillView.state = .active
+        self.pillView.appearance = darkAppearance
+        self.pillView.wantsLayer = true
+        self.pillView.layer?.cornerRadius = 11
+        self.pillView.layer?.borderWidth = 0.5
+        self.pillView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
 
-        self.statsLabel = NSTextField(labelWithString: "-- ms")
-        self.statsLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        self.statsLabel.textColor = .secondaryLabelColor
+        self.pillButton = NSButton(title: "▾ \(hostTitle)", target: nil, action: nil)
+        self.pillButton.translatesAutoresizingMaskIntoConstraints = false
+        self.pillButton.isBordered = false
+        self.pillButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        self.pillButton.contentTintColor = .white
 
-        self.displayPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        self.displayPopup.controlSize = .small
-        self.displayPopup.addItem(withTitle: "主显示器")
+        // Expanded dark HUD toolbar
+        self.toolbarView = NSVisualEffectView()
+        self.toolbarView.translatesAutoresizingMaskIntoConstraints = false
+        self.toolbarView.material = .hudWindow
+        self.toolbarView.blendingMode = .withinWindow
+        self.toolbarView.state = .active
+        self.toolbarView.appearance = darkAppearance
+        self.toolbarView.wantsLayer = true
+        self.toolbarView.layer?.cornerRadius = 11
+        self.toolbarView.layer?.borderWidth = 0.5
+        self.toolbarView.layer?.borderColor = NSColor(white: 1.0, alpha: 0.18).cgColor
 
-        self.micButton = NSButton(title: "麦克风", target: nil, action: nil)
-        self.micButton.bezelStyle = .rounded
-        self.micButton.controlSize = .small
+        self.hostBadgeLabel = NSTextField(labelWithString: hostTitle)
+        self.hostBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        self.hostBadgeLabel.textColor = .white
+
+        self.displayMenuBtn = Self.makeHudButton("显示器 ▾")
+        self.pictureMenuBtn = Self.makeHudButton("画面 ▾")
+        self.soundBtn = Self.makeHudButton(initialSoundMuted ? "静音" : "声音")
+        self.micBtn = Self.makeHudButton("麦克风")
+        self.inputMenuBtn = Self.makeHudButton("键鼠 ▾")
+        self.moreMenuBtn = Self.makeHudButton("⋯")
+        self.disconnectBtn = Self.makeHudButton("断开")
+        self.disconnectBtn.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.42, blue: 0.42, alpha: 1.0)
 
         super.init(window: win)
         win.delegate = self
 
-        self.displayPopup.target = self
-        self.displayPopup.action = #selector(displaySelected)
-        self.micButton.target = self
-        self.micButton.action = #selector(toggleMic)
+        // Wire button targets/actions
+        self.pillButton.target = self
+        self.pillButton.action = #selector(pillClicked)
+        self.displayMenuBtn.target = self
+        self.displayMenuBtn.action = #selector(showDisplayMenu)
+        self.pictureMenuBtn.target = self
+        self.pictureMenuBtn.action = #selector(showPictureMenu)
+        self.soundBtn.target = self
+        self.soundBtn.action = #selector(toggleSoundMute)
+        self.micBtn.target = self
+        self.micBtn.action = #selector(toggleMic)
+        self.inputMenuBtn.target = self
+        self.inputMenuBtn.action = #selector(showInputMenu)
+        self.moreMenuBtn.target = self
+        self.moreMenuBtn.action = #selector(showMoreMenu)
+        self.disconnectBtn.target = self
+        self.disconnectBtn.action = #selector(disconnectClicked)
 
-        let stack = NSStackView(views: [
-            titleLabel,
-            statsLabel,
-            displayPopup,
-            makeToolbarButton("办公/游戏", action: #selector(toggleMode)),
-            makeToolbarButton("相对鼠标", action: #selector(toggleRelativeMouse)),
-            micButton,
-            makeToolbarButton("发文件", action: #selector(pickAndSendFiles)),
-            makeToolbarButton("Ctrl+Alt+Del", action: #selector(sendSas)),
-            makeToolbarButton("全屏", action: #selector(toggleFullscreen)),
-            makeToolbarButton("断开", action: #selector(disconnectClicked)),
+        // Assemble collapsed pill
+        pillView.addSubview(pillButton)
+        NSLayoutConstraint.activate([
+            pillButton.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 12),
+            pillButton.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -12),
+            pillButton.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 3),
+            pillButton.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -3),
         ])
-        stack.orientation = .horizontal
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        stack.frame = toolbarPanel.bounds
-        stack.autoresizingMask = [.width, .height]
-        toolbarPanel.addSubview(stack)
-        root.addSubview(toolbarPanel)
+        root.addSubview(pillView)
+        NSLayoutConstraint.activate([
+            pillView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            pillView.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            pillView.heightAnchor.constraint(equalToConstant: 24),
+        ])
 
+        // Assemble expanded toolbar
+        let stack = NSStackView(views: [
+            hostBadgeLabel,
+            Self.makeDivider(),
+            displayMenuBtn,
+            pictureMenuBtn,
+            soundBtn,
+            micBtn,
+            inputMenuBtn,
+            moreMenuBtn,
+            Self.makeDivider(),
+            disconnectBtn,
+        ])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        toolbarView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: toolbarView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: toolbarView.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: toolbarView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: toolbarView.bottomAnchor),
+        ])
+        root.addSubview(toolbarView)
+        NSLayoutConstraint.activate([
+            toolbarView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            toolbarView.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            toolbarView.heightAnchor.constraint(equalToConstant: 36),
+        ])
+
+        // Start expanded for 3 seconds so the user sees the toolbar, then auto-hide into the pill.
+        setToolbarExpanded(true, animated: false)
+        scheduleAutoCollapse(delay: 3.0)
+        refreshButtonStates()
+
+        // Wire input handlers
         root.onHotkey = { [weak self] keyCode in
             self?.handleSessionHotkey(keyCode) ?? false
         }
         root.onKeyEvent = { [weak self] keyCode, down in
-            guard let self else { return }
+            guard let self, self.controlling else { return }
             if let sc = KeyMap.macToScancode(keyCode, swapCmdCtrl: self.swapCmdCtrl) {
                 self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
             }
         }
         root.onMouseMove = { [weak self] pt, dx, dy in
             guard let self else { return }
+            self.handleTopEdgeHover(pointInRoot: pt)
+            guard self.controlling else { return }
             if self.relativeMouse {
                 self.session.sendMouseRel(dx: Int32(dx), dy: Int32(dy))
             } else {
@@ -134,10 +294,12 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
             }
         }
         root.onMouseButton = { [weak self] btn, down in
-            self?.session.sendMouseButton(btn, down: down)
+            guard let self, self.controlling else { return }
+            self.session.sendMouseButton(btn, down: down)
         }
         root.onWheel = { [weak self] dx, dy in
-            self?.session.sendWheel(dx: dx, dy: dy)
+            guard let self, self.controlling else { return }
+            self.session.sendWheel(dx: dx, dy: dy)
         }
         root.onFilesDropped = { [weak self] paths in
             self?.sendFilePaths(paths)
@@ -146,27 +308,220 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    private func makeToolbarButton(_ title: String, action: Selector) -> NSButton {
-        let btn = NSButton(title: title, target: self, action: action)
+    private static func makeHudButton(_ title: String) -> NSButton {
+        let btn = NSButton(title: title, target: nil, action: nil)
         btn.bezelStyle = .rounded
         btn.controlSize = .small
+        btn.font = .systemFont(ofSize: 11.5, weight: .medium)
         return btn
+    }
+
+    private static func makeDivider() -> NSView {
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.2).cgColor
+        NSLayoutConstraint.activate([
+            v.widthAnchor.constraint(equalToConstant: 1),
+            v.heightAnchor.constraint(equalToConstant: 16),
+        ])
+        return v
+    }
+
+    // MARK: - Auto-Hide Pill & Toolbar Visibility
+
+    private func handleTopEdgeHover(pointInRoot pt: NSPoint) {
+        guard !toolbarPinned, !relativeMouse else { return }
+        let h = rootView.bounds.height
+        let nearTop = pt.y >= h - 46
+        let overToolbar = !toolbarView.isHidden && toolbarView.frame.insetBy(dx: -16, dy: -16).contains(pt)
+        let overPill = !pillView.isHidden && pillView.frame.insetBy(dx: -20, dy: -12).contains(pt)
+
+        if overPill || (nearTop && toolbarView.isHidden && abs(pt.x - rootView.bounds.midX) < 180) {
+            collapseTimer?.invalidate()
+            setToolbarExpanded(true, animated: true)
+        } else if !toolbarView.isHidden && !overToolbar && !isMenuOpen {
+            scheduleAutoCollapse(delay: 0.7)
+        } else if overToolbar {
+            collapseTimer?.invalidate()
+        }
+    }
+
+    private func scheduleAutoCollapse(delay: TimeInterval) {
+        collapseTimer?.invalidate()
+        guard !toolbarPinned, !isMenuOpen else { return }
+        collapseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, !self.toolbarPinned, !self.isMenuOpen else { return }
+            self.setToolbarExpanded(false, animated: true)
+        }
+    }
+
+    private func setToolbarExpanded(_ expanded: Bool, animated: Bool) {
+        DispatchQueue.main.async {
+            if expanded {
+                self.toolbarView.isHidden = false
+                self.pillView.isHidden = true
+            } else {
+                self.toolbarView.isHidden = true
+                self.pillView.isHidden = false
+            }
+            if animated {
+                let target = expanded ? self.toolbarView : self.pillView
+                target.alphaValue = 0.0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    target.animator().alphaValue = 1.0
+                }
+            } else {
+                self.toolbarView.alphaValue = 1.0
+                self.pillView.alphaValue = 1.0
+            }
+        }
+    }
+
+    @objc private func pillClicked() {
+        collapseTimer?.invalidate()
+        setToolbarExpanded(true, animated: true)
+    }
+
+    func toggleToolbarPin() {
+        toolbarPinned.toggle()
+        if toolbarPinned {
+            collapseTimer?.invalidate()
+            setToolbarExpanded(true, animated: true)
+        } else {
+            scheduleAutoCollapse(delay: 0.5)
+        }
+    }
+
+    // MARK: - State Updates from AppDelegate
+
+    func updateSessionInfo(
+        displays: [RemoteDisplayItem],
+        virtualDisplayAvailable: Bool,
+        micDevice: String
+    ) {
+        self.displays = displays
+        self.virtualDisplayAvailable = virtualDisplayAvailable
+        self.micDevice = micDevice
+        refreshButtonStates()
     }
 
     func updateDisplays(_ items: [RemoteDisplayItem]) {
         self.displays = items
+        let virtualCount = UInt32(items.filter { $0.isVirtual }.count)
+        if virtualCount > 0 {
+            self.vdCount = virtualCount
+        }
+        refreshButtonStates()
+    }
+
+    func updateDisplaySetupState(vdCount: UInt32, physicalOff: Bool, blockInput: Bool) {
+        self.vdCount = vdCount
+        self.physicalOff = physicalOff
+        self.blockInput = blockInput
+        refreshButtonStates()
+    }
+
+    func updateStreamStarted(
+        displayId: UInt32,
+        width: Int,
+        height: Int,
+        codec: Int,
+        encoderName: String,
+        hdr: Bool,
+        mode: Int
+    ) {
+        self.activeDisplayId = displayId
+        self.stats.width = width
+        self.stats.height = height
+        self.stats.encoderName = encoderName
+        self.stats.hdr = hdr
+        self.stats.codecName = codec == 2 ? "HEVC" : (codec == 3 ? "AV1" : "H.264")
+        if mode == 2 { self.isGameMode = true }
+        else if mode == 1 { self.isGameMode = false }
+        refreshButtonStates()
+    }
+
+    func updateTransport(_ via: String) {
+        self.activeTransport = via
+        self.stats.transport = via
+        refreshBadges()
+    }
+
+    func updateStats(
+        fps: Int,
+        bitrateKbps: Int,
+        targetKbps: Int,
+        encodeMsP50: Double,
+        encodeMsP99: Double,
+        captureMsP50: Double,
+        rttMs: Double,
+        lossPct: Double,
+        fecPercent: Int,
+        captureNote: String
+    ) {
+        stats.fps = fps
+        stats.bitrateKbps = bitrateKbps
+        stats.targetKbps = targetKbps
+        stats.encodeMsP50 = encodeMsP50
+        stats.encodeMsP99 = encodeMsP99
+        stats.captureMsP50 = captureMsP50
+        if rttMs > 0 { stats.rttMs = rttMs }
+        stats.lossPct = lossPct
+        stats.fecPercent = fecPercent
+        stats.captureNote = captureNote
+        refreshBadges()
+    }
+
+    func updateRtt(rttMs: Double) {
+        stats.rttMs = rttMs
+        refreshBadges()
+    }
+
+    func updateSoundMuted(_ muted: Bool) {
+        soundMuted = muted
+        refreshButtonStates()
+    }
+
+    private func refreshBadges() {
         DispatchQueue.main.async {
-            self.displayPopup.removeAllItems()
-            if items.isEmpty {
-                self.displayPopup.addItem(withTitle: "主显示器")
-                return
-            }
-            for (idx, d) in items.enumerated() {
-                let label = "屏 \(idx + 1) (\(d.width)×\(d.height))"
-                self.displayPopup.addItem(withTitle: label)
-            }
+            let rttStr = self.stats.rttMs > 0 ? String(format: "%.0fms", self.stats.rttMs) : "--ms"
+            let via = self.activeTransport.uppercased()
+            self.hostBadgeLabel.stringValue = "\(self.hostTitle) · \(rttStr)"
+            self.pillButton.title = "▾ \(self.hostTitle) · \(rttStr) · \(via)"
         }
     }
+
+    private func refreshButtonStates() {
+        DispatchQueue.main.async {
+            self.soundBtn.title = self.soundMuted ? "静音" : "声音"
+            self.soundBtn.contentTintColor = self.soundMuted
+                ? NSColor(calibratedRed: 1.0, green: 0.65, blue: 0.35, alpha: 1.0)
+                : nil
+
+            let hasMic = !self.micDevice.isEmpty
+            self.micBtn.isEnabled = hasMic
+            self.micBtn.title = self.micEnabled ? "麦克风(开)" : "麦克风"
+            self.micBtn.contentTintColor = self.micEnabled
+                ? NSColor(calibratedRed: 0.35, green: 0.88, blue: 0.55, alpha: 1.0)
+                : nil
+            self.micBtn.toolTip = hasMic
+                ? "将本机麦克风传入被控端（\(self.micDevice)）"
+                : "被控端未安装虚拟音频线（VB-Cable），无法回传麦克风"
+
+            let modeLabel = self.isGameMode ? "游戏" : "办公"
+            self.pictureMenuBtn.title = "\(modeLabel) ▾"
+
+            let privActive = self.physicalOff && self.blockInput && self.vdCount > 0
+            self.displayMenuBtn.title = privActive ? "隐私屏 ▾" : "显示器 ▾"
+            self.displayMenuBtn.contentTintColor = privActive
+                ? NSColor(calibratedRed: 0.55, green: 0.78, blue: 1.0, alpha: 1.0)
+                : nil
+        }
+    }
+
+    // MARK: - Cursor
 
     func updateCursorShape(id: UInt32, width: Int, height: Int, hotX: Int, hotY: Int, rgba: Data) {
         guard width > 0, height > 0, rgba.count >= width * height * 4 else { return }
@@ -205,39 +560,389 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    private var lastFps: Int = 0
-    private var lastBitrateKbps: Int = 0
-    private var lastRttMs: Double = 0
+    // MARK: - Menus (Windows Parity)
 
-    func updateStats(fps: Int, bitrateKbps: Int, rttMs: Double) {
-        lastFps = fps
-        lastBitrateKbps = bitrateKbps
-        if rttMs > 0 { lastRttMs = rttMs }
-        renderStatsLabel()
+    private func popupMenu(_ menu: NSMenu, below button: NSButton) {
+        menu.delegate = self
+        isMenuOpen = true
+        collapseTimer?.invalidate()
+        let pt = NSPoint(x: 0, y: button.bounds.height + 4)
+        menu.popUp(positioning: nil, at: pt, in: button)
     }
 
-    func updateRtt(rttMs: Double) {
-        lastRttMs = rttMs
-        renderStatsLabel()
-    }
-
-    private func renderStatsLabel() {
-        DispatchQueue.main.async {
-            self.statsLabel.stringValue = String(format: "%d fps · %.1f Mbps · %.0f ms", self.lastFps, Double(self.lastBitrateKbps) / 1000.0, self.lastRttMs)
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        if !toolbarPinned {
+            scheduleAutoCollapse(delay: 1.0)
         }
     }
 
-    private var isGameMode = false
+    @objc private func showDisplayMenu() {
+        let menu = NSMenu(title: "显示器")
 
-    @objc private func displaySelected() {
-        let idx = displayPopup.indexOfSelectedItem
-        guard idx >= 0 && idx < displays.count else { return }
-        session.switchDisplay(slot: slot, displayId: displays[idx].id)
+        if displays.isEmpty {
+            let item = NSMenuItem(title: "主显示器", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for (idx, d) in displays.enumerated() {
+                var tags: [String] = []
+                tags.append(d.isVirtual ? "虚拟" : "物理")
+                if d.primary { tags.append("主") }
+                if d.hdr { tags.append("HDR") }
+                let label = "屏幕 \(idx + 1) · \(tags.joined(separator: "·"))  \(d.width)×\(d.height)"
+                let item = NSMenuItem(title: label, action: #selector(menuSwitchDisplay(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = Int(d.id)
+                if d.id == activeDisplayId || (activeDisplayId == 0 && d.primary) {
+                    item.state = .on
+                }
+                menu.addItem(item)
+            }
+
+            if displays.count > 1 {
+                let openWinItem = NSMenuItem(title: "在新窗口打开…", action: nil, keyEquivalent: "")
+                let sub = NSMenu(title: "在新窗口打开")
+                for (idx, d) in displays.enumerated() {
+                    let kind = d.isVirtual ? "虚拟" : "物理"
+                    let mi = NSMenuItem(
+                        title: "屏幕 \(idx + 1) · \(kind)  \(d.width)×\(d.height)",
+                        action: #selector(menuOpenDisplayInNewWindow(_:)),
+                        keyEquivalent: ""
+                    )
+                    mi.target = self
+                    mi.tag = Int(d.id)
+                    sub.addItem(mi)
+                }
+                openWinItem.submenu = sub
+                menu.addItem(openWinItem)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        if virtualDisplayAvailable {
+            let addVd = NSMenuItem(
+                title: "＋ 新建虚拟屏，在新窗口显示",
+                action: #selector(menuCreateVirtualWindow),
+                keyEquivalent: ""
+            )
+            addVd.target = self
+            addVd.isEnabled = vdCount < 4
+            menu.addItem(addVd)
+
+            let vdCountItem = NSMenuItem(title: "虚拟显示器数量（当前：\(vdCount == 0 ? "不用" : "\(vdCount) 个")）", action: nil, keyEquivalent: "")
+            let vdSub = NSMenu(title: "虚拟显示器数量")
+            for n in 0...4 {
+                let title = n == 0 ? "不使用虚拟屏" : "\(n) 个虚拟屏"
+                let mi = NSMenuItem(title: title, action: #selector(menuSetVdCount(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.tag = n
+                if UInt32(n) == vdCount { mi.state = .on }
+                vdSub.addItem(mi)
+            }
+            vdCountItem.submenu = vdSub
+            menu.addItem(vdCountItem)
+
+            let physOffItem = NSMenuItem(
+                title: "关闭被控端物理显示器（黑屏）",
+                action: #selector(menuTogglePhysicalOff),
+                keyEquivalent: ""
+            )
+            physOffItem.target = self
+            physOffItem.state = physicalOff ? .on : .off
+            physOffItem.isEnabled = vdCount > 0
+            menu.addItem(physOffItem)
+
+            let blockItem = NSMenuItem(
+                title: "屏蔽被控端本地键盘鼠标",
+                action: #selector(menuToggleBlockInput),
+                keyEquivalent: ""
+            )
+            blockItem.target = self
+            blockItem.state = blockInput ? .on : .off
+            menu.addItem(blockItem)
+
+            menu.addItem(.separator())
+
+            let privacyItem = NSMenuItem(
+                title: "一键隐私屏（虚拟屏 + 黑屏 + 禁键鼠）",
+                action: #selector(menuEnablePrivacyScreen),
+                keyEquivalent: ""
+            )
+            privacyItem.target = self
+            menu.addItem(privacyItem)
+
+            let restoreItem = NSMenuItem(
+                title: "恢复被控端原样",
+                action: #selector(menuRestoreDisplays),
+                keyEquivalent: ""
+            )
+            restoreItem.target = self
+            restoreItem.isEnabled = (vdCount > 0 || physicalOff || blockInput)
+            menu.addItem(restoreItem)
+        } else {
+            let hint = NSMenuItem(title: "被控端未安装虚拟显示器驱动", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
+
+        popupMenu(menu, below: displayMenuBtn)
+    }
+
+    @objc private func showPictureMenu() {
+        let menu = NSMenu(title: "画面与网络")
+
+        let officeItem = NSMenuItem(title: "办公 · 清晰", action: #selector(menuSetOfficeMode), keyEquivalent: "")
+        officeItem.target = self
+        officeItem.state = isGameMode ? .off : .on
+        menu.addItem(officeItem)
+
+        let gameItem = NSMenuItem(title: "游戏 · 流畅", action: #selector(menuSetGameMode), keyEquivalent: "")
+        gameItem.target = self
+        gameItem.state = isGameMode ? .on : .off
+        menu.addItem(gameItem)
+
+        menu.addItem(.separator())
+
+        let policyHeader = NSMenuItem(title: "网络变差时", action: nil, keyEquivalent: "")
+        policyHeader.isEnabled = false
+        menu.addItem(policyHeader)
+
+        let policies: [(String, String)] = [
+            ("auto", "自动（办公保清晰 / 游戏保流畅）"),
+            ("quality", "清晰优先"),
+            ("balanced", "均衡"),
+            ("smooth", "流畅优先"),
+            ("fixed", "固定码率"),
+        ]
+        for (key, label) in policies {
+            let mi = NSMenuItem(title: label, action: #selector(menuSetBitratePolicy(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = key
+            mi.state = (bitratePolicy == key) ? .on : .off
+            menu.addItem(mi)
+        }
+
+        if stats.bitrateKbps > 0 || stats.targetKbps > 0 {
+            let cur = Double(stats.bitrateKbps) / 1000.0
+            let tgt = Double(stats.targetKbps) / 1000.0
+            let rateText = stats.targetKbps > 0
+                ? String(format: "当前 %.1f / 目标 %.1f Mbps", cur, tgt)
+                : String(format: "当前 %.1f Mbps", cur)
+            let rateItem = NSMenuItem(title: rateText, action: nil, keyEquivalent: "")
+            rateItem.isEnabled = false
+            menu.addItem(rateItem)
+        }
+
+        menu.addItem(.separator())
+
+        let transportHeader = NSMenuItem(title: "连接方式（当前：\(activeTransport.uppercased())）", action: nil, keyEquivalent: "")
+        transportHeader.isEnabled = false
+        menu.addItem(transportHeader)
+
+        let transports: [(String, String)] = [
+            ("auto", "自动（UDP 优先，不通回退 TCP）"),
+            ("udp", "仅 UDP（低延迟）"),
+            ("tcp", "仅 TCP（防 UDP 限速/丢包）"),
+        ]
+        for (key, label) in transports {
+            let mi = NSMenuItem(title: label, action: #selector(menuSetTransport(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = key
+            mi.state = (transportPref == key) ? .on : .off
+            menu.addItem(mi)
+        }
+
+        popupMenu(menu, below: pictureMenuBtn)
+    }
+
+    @objc private func showInputMenu() {
+        let menu = NSMenu(title: "键鼠控制")
+
+        let grabItem = NSMenuItem(
+            title: "捕获系统快捷键（Cmd+Tab 等）  ⌃⌥⇧Q",
+            action: #selector(toggleKeyboardGrab),
+            keyEquivalent: ""
+        )
+        grabItem.target = self
+        grabItem.state = keyboardGrabbed ? .on : .off
+        menu.addItem(grabItem)
+
+        let relItem = NSMenuItem(
+            title: "锁定鼠标（相对模式）  ⌃⌥⇧R",
+            action: #selector(toggleRelativeMouse),
+            keyEquivalent: ""
+        )
+        relItem.target = self
+        relItem.state = relativeMouse ? .on : .off
+        menu.addItem(relItem)
+
+        let swapItem = NSMenuItem(
+            title: "互换 Command 与 Ctrl",
+            action: #selector(toggleSwapCmdCtrl),
+            keyEquivalent: ""
+        )
+        swapItem.target = self
+        swapItem.state = swapCmdCtrl ? .on : .off
+        menu.addItem(swapItem)
+
+        menu.addItem(.separator())
+
+        let sasItem = NSMenuItem(
+            title: "发送 Ctrl+Alt+Del  ⌃⌥⇧D",
+            action: #selector(sendSas),
+            keyEquivalent: ""
+        )
+        sasItem.target = self
+        menu.addItem(sasItem)
+
+        popupMenu(menu, below: inputMenuBtn)
+    }
+
+    @objc private func showMoreMenu() {
+        let menu = NSMenu(title: "更多")
+
+        let sendFileItem = NSMenuItem(title: "发送文件…", action: #selector(pickAndSendFiles), keyEquivalent: "")
+        sendFileItem.target = self
+        menu.addItem(sendFileItem)
+
+        let statsItem = NSMenuItem(
+            title: "统计信息面板  ⌃⌥⇧S",
+            action: #selector(toggleStatsPanel),
+            keyEquivalent: ""
+        )
+        statsItem.target = self
+        statsItem.state = statsVisible ? .on : .off
+        menu.addItem(statsItem)
+
+        let pinItem = NSMenuItem(
+            title: "固定顶部工具条  ⌃⌥⇧T",
+            action: #selector(menuTogglePin),
+            keyEquivalent: ""
+        )
+        pinItem.target = self
+        pinItem.state = toolbarPinned ? .on : .off
+        menu.addItem(pinItem)
+
+        let fsItem = NSMenuItem(title: "切换全屏  ⌃⌥⇧F", action: #selector(toggleFullscreen), keyEquivalent: "")
+        fsItem.target = self
+        menu.addItem(fsItem)
+
+        popupMenu(menu, below: moreMenuBtn)
+    }
+
+    // MARK: - Actions
+
+    private func currentBackingPixelSize() -> (UInt32, UInt32) {
+        let sz = videoView.convertToBacking(videoView.bounds.size)
+        let w = max(640, (UInt32(sz.width) / 2) * 2)
+        let h = max(480, (UInt32(sz.height) / 2) * 2)
+        return (w, h)
+    }
+
+    @objc private func menuSwitchDisplay(_ sender: NSMenuItem) {
+        let id = UInt32(sender.tag)
+        activeDisplayId = id
+        session.switchDisplay(slot: slot, displayId: id)
+    }
+
+    @objc private func menuOpenDisplayInNewWindow(_ sender: NSMenuItem) {
+        onOpenNewWindow?(UInt32(sender.tag))
+    }
+
+    @objc private func menuCreateVirtualWindow() {
+        onCreateVirtualAndOpenWindow?()
+    }
+
+    @objc private func menuSetVdCount(_ sender: NSMenuItem) {
+        let count = UInt32(max(0, min(4, sender.tag)))
+        let physOff = count > 0 ? physicalOff : false
+        let (w, h) = currentBackingPixelSize()
+        onDisplaySetupChanged?(count, physOff, blockInput, w, h)
+    }
+
+    @objc private func menuTogglePhysicalOff() {
+        let next = !physicalOff
+        let (w, h) = currentBackingPixelSize()
+        onDisplaySetupChanged?(vdCount, next, blockInput, w, h)
+    }
+
+    @objc private func menuToggleBlockInput() {
+        let next = !blockInput
+        let (w, h) = currentBackingPixelSize()
+        onDisplaySetupChanged?(vdCount, physicalOff, next, w, h)
+    }
+
+    @objc private func menuEnablePrivacyScreen() {
+        let count = max(1, vdCount)
+        let (w, h) = currentBackingPixelSize()
+        onDisplaySetupChanged?(count, true, true, w, h)
+    }
+
+    @objc private func menuRestoreDisplays() {
+        onDisplaySetupChanged?(0, false, false, 0, 0)
+    }
+
+    @objc private func menuSetOfficeMode() {
+        isGameMode = false
+        session.setMode("office")
+        refreshButtonStates()
+    }
+
+    @objc private func menuSetGameMode() {
+        isGameMode = true
+        session.setMode("game")
+        refreshButtonStates()
     }
 
     @objc private func toggleMode() {
         isGameMode.toggle()
         session.setMode(isGameMode ? "game" : "office")
+        refreshButtonStates()
+    }
+
+    @objc private func menuSetBitratePolicy(_ sender: NSMenuItem) {
+        guard let policy = sender.representedObject as? String else { return }
+        bitratePolicy = policy
+        session.setBitratePolicy(policy)
+    }
+
+    @objc private func menuSetTransport(_ sender: NSMenuItem) {
+        guard let pref = sender.representedObject as? String else { return }
+        transportPref = pref
+        onTransportChanged?(pref)
+    }
+
+    @objc private func toggleSoundMute() {
+        soundMuted.toggle()
+        onSoundMuteToggle?(soundMuted)
+        refreshButtonStates()
+    }
+
+    @objc private func toggleMic() {
+        guard !micDevice.isEmpty else { return }
+        micEnabled.toggle()
+        onMicToggle?(micEnabled)
+        refreshButtonStates()
+    }
+
+    @objc private func toggleKeyboardGrab() {
+        if keyboardGrabbed {
+            keyboardGrabber.stop()
+            keyboardGrabbed = false
+        } else if let win = window {
+            keyboardGrabbed = keyboardGrabber.start(
+                window: win,
+                onHotkey: { [weak self] code in self?.handleSessionHotkey(code) ?? false },
+                onKey: { [weak self] code, down in
+                    guard let self, self.controlling else { return }
+                    if let sc = KeyMap.macToScancode(code, swapCmdCtrl: self.swapCmdCtrl) {
+                        self.session.sendKey(scancode: sc.code, extended: sc.extended, down: down)
+                    }
+                }
+            )
+        }
     }
 
     @objc private func toggleRelativeMouse() {
@@ -246,10 +951,17 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         if relativeMouse { NSCursor.hide() } else { NSCursor.unhide() }
     }
 
-    @objc private func toggleMic() {
-        micEnabled.toggle()
-        micButton.title = micEnabled ? "麦克风(开)" : "麦克风"
-        onMicToggle?(micEnabled)
+    @objc private func toggleSwapCmdCtrl() {
+        swapCmdCtrl.toggle()
+    }
+
+    @objc private func toggleStatsPanel() {
+        statsVisible.toggle()
+        onStatsVisibilityChanged?(statsVisible)
+    }
+
+    @objc private func menuTogglePin() {
+        toggleToolbarPin()
     }
 
     @objc private func pickAndSendFiles() {
@@ -284,8 +996,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
     /// Ctrl + Option + Shift + Key hotkeys (matching Windows Ctrl+Alt+Shift+...)
     private func handleSessionHotkey(_ keyCode: UInt16) -> Bool {
         switch keyCode {
-        case 0x11: // T: toggle toolbar visibility
-            toolbarPanel.isHidden.toggle()
+        case 0x11: // T: pin / unpin toolbar
+            toggleToolbarPin()
+            return true
+        case 0x0C: // Q: toggle keyboard grab
+            toggleKeyboardGrab()
+            return true
+        case 0x01: // S: toggle stats HUD
+            toggleStatsPanel()
             return true
         case 0x2E: // M: office/game mode
             toggleMode()
@@ -307,11 +1025,18 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
+    func windowDidResize(_ notification: Notification) {
+        let (w, h) = currentBackingPixelSize()
+        onWindowBackingSizeChanged?(w, h)
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         session.sendReleaseAll()
     }
 
     func windowWillClose(_ notification: Notification) {
+        collapseTimer?.invalidate()
+        keyboardGrabber.stop()
         if relativeMouse {
             CGAssociateMouseAndMouseCursorPosition(1)
             NSCursor.unhide()
@@ -326,7 +1051,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate 
 }
 
 /// Captures keyboard, mouse, scroll, session hotkeys, and drag-and-drop file events over the video view.
-private final class RemoteInputContainerView: NSView {
+final class RemoteInputContainerView: NSView {
     var onHotkey: ((UInt16) -> Bool)?
     var onKeyEvent: ((UInt16, Bool) -> Void)?
     var onMouseMove: ((NSPoint, CGFloat, CGFloat) -> Void)?

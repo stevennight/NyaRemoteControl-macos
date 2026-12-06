@@ -20,6 +20,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentSessionTitle: String = ""
     private var currentSwapCmdCtrl: Bool = false
     private var currentPrintMode: String = "print"
+    private var currentMode: String = "office"
+    private var currentBitratePolicy: String = "auto"
+    private var currentTransportPref: String = "auto"
+    private var currentActiveTransport: String = "udp"
+    private var currentSoundMuted: Bool = false
+    private var currentVdCount: UInt32 = 0
+    private var currentPhysicalOff: Bool = false
+    private var currentBlockInput: Bool = false
+    private var currentDisplays: [RemoteDisplayItem] = []
+    private var currentVirtualDisplayAvailable: Bool = false
+    private var currentMicDevice: String = ""
+    private var pendingOpenNewVirtualWindow: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -231,6 +243,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.currentSessionTitle = displayName
         self.currentSwapCmdCtrl = swapCmdCtrl
         self.currentPrintMode = settingsDict["print_mode"] as? String ?? "print"
+        self.currentMode = settingsDict["mode"] as? String ?? "office"
+        self.currentBitratePolicy = settingsDict["bitrate_policy"] as? String ?? "auto"
+        self.currentTransportPref = settingsDict["transport"] as? String ?? "auto"
+        self.currentActiveTransport = "udp"
+        self.currentSoundMuted = !(settingsDict["audio"] as? Bool ?? true)
+        self.currentVdCount = UInt32(settingsDict["vd_count"] as? Int ?? 0)
+        self.currentPhysicalOff = settingsDict["physical_off"] as? Bool ?? false
+        self.currentBlockInput = settingsDict["block_input"] as? Bool ?? false
+        self.currentDisplays = []
+        self.currentVirtualDisplayAvailable = false
+        self.currentMicDevice = ""
+        self.pendingOpenNewVirtualWindow = false
         launcher.emit(event: "connect", payload: ["phase": "connecting", "label": displayName])
 
         // Only request HDR10 passthrough on true reference HDR/XDR displays;
@@ -276,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let session = try NyaSessionClient(dataDir: dataDir, configJson: cfgJson)
             self.activeSession = session
             let audio = AudioEngine()
+            audio.isMuted = currentSoundMuted
             audio.startPlayback()
             self.audioEngine = audio
 
@@ -295,8 +320,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openDisplayWindow(slot: UInt32, title: String, session: NyaSessionClient, swapCmdCtrl: Bool) {
-        let win = RemoteDisplayWindowController(slot: slot, hostTitle: title, session: session, swapCmdCtrl: swapCmdCtrl)
+        let win = RemoteDisplayWindowController(
+            slot: slot,
+            hostTitle: title,
+            session: session,
+            swapCmdCtrl: swapCmdCtrl,
+            initialMode: currentMode,
+            initialBitratePolicy: currentBitratePolicy,
+            initialTransport: currentTransportPref,
+            initialSoundMuted: currentSoundMuted,
+            initialVdCount: currentVdCount,
+            initialPhysicalOff: currentPhysicalOff,
+            initialBlockInput: currentBlockInput
+        )
+        win.updateSessionInfo(
+            displays: currentDisplays,
+            virtualDisplayAvailable: currentVirtualDisplayAvailable,
+            micDevice: currentMicDevice
+        )
+        win.updateTransport(currentActiveTransport)
         win.onDisconnect = { [weak self] in self?.stopSession() }
+        win.onSoundMuteToggle = { [weak self] muted in
+            guard let self else { return }
+            self.currentSoundMuted = muted
+            self.audioEngine?.isMuted = muted
+            for (_, w) in self.displayWindows { w.updateSoundMuted(muted) }
+        }
         win.onMicToggle = { [weak self, weak session] enabled in
             guard let self, let session else { return }
             if enabled {
@@ -306,6 +355,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.audioEngine?.stopMicrophone()
             }
+        }
+        win.onDisplaySetupChanged = { [weak self, weak session] vdCount, physicalOff, blockInput, vdW, vdH in
+            guard let self, let session else { return }
+            self.currentVdCount = vdCount
+            self.currentPhysicalOff = physicalOff && vdCount > 0
+            self.currentBlockInput = blockInput
+            for (_, w) in self.displayWindows {
+                w.updateDisplaySetupState(vdCount: self.currentVdCount, physicalOff: self.currentPhysicalOff, blockInput: self.currentBlockInput)
+            }
+            session.setDisplaySetup(
+                vdCount: self.currentVdCount,
+                physicalOff: self.currentPhysicalOff,
+                blockInput: self.currentBlockInput,
+                vdWidth: vdW,
+                vdHeight: vdH
+            )
+        }
+        win.onOpenNewWindow = { [weak self, weak session] displayId in
+            guard let self, let session else { return }
+            var nextSlot: UInt32 = 1
+            while self.displayWindows[nextSlot] != nil { nextSlot += 1 }
+            self.openDisplayWindow(slot: nextSlot, title: self.currentSessionTitle, session: session, swapCmdCtrl: self.currentSwapCmdCtrl)
+            session.switchDisplay(slot: nextSlot, displayId: displayId)
+        }
+        win.onCreateVirtualAndOpenWindow = { [weak self, weak session] in
+            guard let self, let session, self.currentVdCount < 4 else { return }
+            self.currentVdCount += 1
+            self.pendingOpenNewVirtualWindow = true
+            for (_, w) in self.displayWindows {
+                w.updateDisplaySetupState(vdCount: self.currentVdCount, physicalOff: self.currentPhysicalOff, blockInput: self.currentBlockInput)
+            }
+            session.setDisplaySetup(
+                vdCount: self.currentVdCount,
+                physicalOff: self.currentPhysicalOff,
+                blockInput: self.currentBlockInput,
+                vdWidth: 1920,
+                vdHeight: 1080
+            )
+        }
+        win.onTransportChanged = { [weak self, weak session] pref in
+            guard let self, let session else { return }
+            self.currentTransportPref = pref
+            for (_, w) in self.displayWindows { w.transportPref = pref }
+            session.setTransport(pref)
+        }
+        win.onTakeControl = { [weak session] kick in
+            session?.takeControl(kick: kick)
         }
         let dec = VideoToolboxDecoder()
         var loggedFirstDecode = false
@@ -382,6 +478,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let actualAddr = ev["address"] as? String ?? address
             let serverName = ev["server_name"] as? String ?? actualAddr
             let fp = ev["fingerprint"] as? String ?? ""
+            let via = ev["transport"] as? String ?? "udp"
+            self.currentActiveTransport = via
+            self.currentSessionTitle = serverName
             let reqObj: [String: Any] = ["address": actualAddr, "server_name": serverName, "fingerprint": fp]
             if let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
                let reqJson = String(data: reqData, encoding: .utf8) {
@@ -396,6 +495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if displayWindows[0] == nil {
                 openDisplayWindow(slot: 0, title: serverName, session: session, swapCmdCtrl: swapCmdCtrl)
             }
+            for (_, w) in displayWindows { w.updateTransport(via) }
         case "need_pairing_code":
             let label = ev["label"] as? String ?? address
             launcher.emit(event: "connect", payload: ["phase": "pairing", "label": label])
@@ -403,18 +503,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let label = ev["label"] as? String ?? address
             let fp = ev["fingerprint"] as? String ?? ""
             launcher.emit(event: "connect", payload: ["phase": "verify", "label": label, "fingerprint": fp])
-        case "session_info", "display_changed":
+        case "session_info":
+            let vdAvail = ev["virtual_display_available"] as? Bool ?? false
+            let micDev = ev["mic_device"] as? String ?? ""
+            self.currentVirtualDisplayAvailable = vdAvail
+            self.currentMicDevice = micDev
             if let arr = ev["displays"] as? [[String: Any]] {
-                let items = arr.map { d in
-                    RemoteDisplayItem(
-                        id: UInt32(d["id"] as? Int ?? 0),
-                        name: d["name"] as? String ?? "",
-                        width: d["width"] as? Int ?? 0,
-                        height: d["height"] as? Int ?? 0,
-                        primary: d["primary"] as? Bool ?? false
-                    )
+                let items = parseDisplayItems(arr)
+                self.currentDisplays = items
+                for (_, w) in displayWindows {
+                    w.updateSessionInfo(displays: items, virtualDisplayAvailable: vdAvail, micDevice: micDev)
                 }
+            }
+        case "display_changed":
+            if let arr = ev["displays"] as? [[String: Any]] {
+                let items = parseDisplayItems(arr)
+                self.currentDisplays = items
                 for (_, w) in displayWindows { w.updateDisplays(items) }
+                if pendingOpenNewVirtualWindow {
+                    let activeIds = Set(displayWindows.values.map { $0.activeDisplayId })
+                    if let newVirt = items.last(where: { $0.isVirtual && !activeIds.contains($0.id) }) {
+                        pendingOpenNewVirtualWindow = false
+                        var nextSlot: UInt32 = 1
+                        while displayWindows[nextSlot] != nil { nextSlot += 1 }
+                        openDisplayWindow(slot: nextSlot, title: currentSessionTitle, session: session, swapCmdCtrl: swapCmdCtrl)
+                        session.switchDisplay(slot: nextSlot, displayId: newVirt.id)
+                    }
+                }
             }
         case "cursor_shape":
             if let id = ev["id"] as? Int,
@@ -438,6 +553,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if displayWindows[slot] == nil {
                 openDisplayWindow(slot: slot, title: currentSessionTitle.isEmpty ? address : currentSessionTitle, session: session, swapCmdCtrl: swapCmdCtrl)
             }
+            let displayId = UInt32(ev["display_id"] as? Int ?? 0)
+            let width = ev["width"] as? Int ?? 0
+            let height = ev["height"] as? Int ?? 0
+            let codec = ev["codec"] as? Int ?? 1
+            let enc = ev["encoder_name"] as? String ?? ""
+            let hdr = ev["hdr"] as? Bool ?? false
+            let mode = ev["mode"] as? Int ?? 1
+            displayWindows[slot]?.updateStreamStarted(
+                displayId: displayId,
+                width: width,
+                height: height,
+                codec: codec,
+                encoderName: enc,
+                hdr: hdr,
+                mode: mode
+            )
         case "clipboard_text":
             if let text = ev["text"] as? String { clipboard?.applyRemoteText(text) }
         case "clipboard_image":
@@ -462,14 +593,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case "pong":
             if let rtt = ev["rtt_ms"] as? Double {
-                displayWindows[0]?.updateRtt(rttMs: rtt)
+                for (_, w) in displayWindows { w.updateRtt(rttMs: rtt) }
             }
         case "server_stats":
             let slot = UInt32(ev["slot"] as? Int ?? 0)
             let fps = ev["fps"] as? Int ?? 0
             let kbps = ev["bitrate_kbps"] as? Int ?? 0
+            let targetKbps = ev["target_kbps"] as? Int ?? 0
+            let encP50 = ev["encode_ms_p50"] as? Double ?? 0
+            let encP99 = ev["encode_ms_p99"] as? Double ?? 0
+            let capP50 = ev["capture_ms_p50"] as? Double ?? 0
             let rtt = ev["path_rtt_ms"] as? Double ?? 0
-            displayWindows[slot]?.updateStats(fps: fps, bitrateKbps: kbps, rttMs: rtt)
+            let loss = ev["path_loss_pct"] as? Double ?? 0
+            let fec = ev["fec_percent"] as? Int ?? 0
+            let note = ev["capture_note"] as? String ?? ""
+            displayWindows[slot]?.updateStats(
+                fps: fps,
+                bitrateKbps: kbps,
+                targetKbps: targetKbps,
+                encodeMsP50: encP50,
+                encodeMsP99: encP99,
+                captureMsP50: capP50,
+                rttMs: rtt,
+                lossPct: loss,
+                fecPercent: fec,
+                captureNote: note
+            )
         case "disconnected":
             launcher.emit(event: "connect", payload: ["phase": "idle"])
             if let reason = ev["reason"] as? String, !reason.isEmpty {
@@ -478,6 +627,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopSession()
         default:
             break
+        }
+    }
+
+    private func parseDisplayItems(_ arr: [[String: Any]]) -> [RemoteDisplayItem] {
+        return arr.map { d in
+            RemoteDisplayItem(
+                id: UInt32(d["id"] as? Int ?? 0),
+                name: d["name"] as? String ?? "",
+                width: d["width"] as? Int ?? 0,
+                height: d["height"] as? Int ?? 0,
+                refreshHz: d["refresh_hz"] as? Int ?? 60,
+                primary: d["primary"] as? Bool ?? false,
+                hdr: d["hdr"] as? Bool ?? false,
+                isVirtual: d["is_virtual"] as? Bool ?? false,
+                virtualIndex: UInt32(d["virtual_index"] as? Int ?? 0)
+            )
         }
     }
 
