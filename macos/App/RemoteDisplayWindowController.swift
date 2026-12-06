@@ -120,6 +120,10 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var onSoundMuteToggle: ((Bool) -> Void)?
     var onMicToggle: ((Bool) -> Void)?
     var onDisplaySetupChanged: ((UInt32, Bool, Bool, UInt32, UInt32) -> Void)?
+    var onPrimaryDisplaySwitched: ((UInt32) -> Void)?
+    var onModeChanged: ((String) -> Void)?
+    var onBitratePolicyChanged: ((String) -> Void)?
+    var onSwapCmdCtrlChanged: ((Bool) -> Void)?
     var onOpenNewWindow: ((UInt32) -> Void)?
     var onCreateVirtualAndOpenWindow: (() -> Void)?
     var onTransportChanged: ((String) -> Void)?
@@ -162,6 +166,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         )
         win.title = slot == 0 ? hostTitle : "\(hostTitle) — 显示器 \(slot + 1)"
         win.center()
+        if slot == 0 {
+            win.setFrameAutosaveName("NyaRemoteDisplaySlot0")
+        }
         win.acceptsMouseMovedEvents = true
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .black
@@ -462,9 +469,18 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             transferHudView.widthAnchor.constraint(equalToConstant: 290),
         ])
 
-        // Start expanded for 3 seconds so the user sees the toolbar, then auto-hide into the pill.
+        // Restore persisted local UI preferences
+        let defaults = UserDefaults.standard
+        self.toolbarPinned = defaults.bool(forKey: "nya.toolbarPinned")
+        self.invertScroll = defaults.bool(forKey: "nya.invertScroll")
+        self.localImeEnabled = defaults.bool(forKey: "nya.localImeEnabled")
+        self.rootView.localImeEnabled = self.localImeEnabled
+
+        // Start expanded for 3 seconds (or stay expanded if pinned).
         setToolbarExpanded(true, animated: false)
-        scheduleAutoCollapse(delay: 3.0)
+        if !self.toolbarPinned {
+            scheduleAutoCollapse(delay: 3.0)
+        }
         refreshButtonStates()
 
         // Wire input handlers
@@ -593,6 +609,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     func toggleToolbarPin() {
         toolbarPinned.toggle()
+        UserDefaults.standard.set(toolbarPinned, forKey: "nya.toolbarPinned")
         if toolbarPinned {
             collapseTimer?.invalidate()
             setToolbarExpanded(true, animated: true)
@@ -1213,6 +1230,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         let id = UInt32(sender.tag)
         activeDisplayId = id
         session.switchDisplay(slot: slot, displayId: id)
+        if slot == 0 {
+            onPrimaryDisplaySwitched?(id)
+        }
     }
 
     @objc private func menuOpenDisplayInNewWindow(_ sender: NSMenuItem) {
@@ -1255,18 +1275,22 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     @objc private func menuSetOfficeMode() {
         isGameMode = false
         session.setMode("office")
+        onModeChanged?("office")
         refreshButtonStates()
     }
 
     @objc private func menuSetGameMode() {
         isGameMode = true
         session.setMode("game")
+        onModeChanged?("game")
         refreshButtonStates()
     }
 
     @objc private func toggleMode() {
         isGameMode.toggle()
-        session.setMode(isGameMode ? "game" : "office")
+        let next = isGameMode ? "game" : "office"
+        session.setMode(next)
+        onModeChanged?(next)
         refreshButtonStates()
     }
 
@@ -1274,6 +1298,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         guard let policy = sender.representedObject as? String else { return }
         bitratePolicy = policy
         session.setBitratePolicy(policy)
+        onBitratePolicyChanged?(policy)
     }
 
     @objc private func menuSetTransport(_ sender: NSMenuItem) {
@@ -1321,14 +1346,17 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func toggleSwapCmdCtrl() {
         swapCmdCtrl.toggle()
+        onSwapCmdCtrlChanged?(swapCmdCtrl)
     }
 
     @objc private func toggleInvertScroll() {
         invertScroll.toggle()
+        UserDefaults.standard.set(invertScroll, forKey: "nya.invertScroll")
     }
 
     @objc private func toggleLocalIme() {
         localImeEnabled.toggle()
+        UserDefaults.standard.set(localImeEnabled, forKey: "nya.localImeEnabled")
         rootView.localImeEnabled = localImeEnabled
         if !localImeEnabled {
             rootView.unmarkText()

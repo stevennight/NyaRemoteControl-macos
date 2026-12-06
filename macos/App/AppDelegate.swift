@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dataDir: String!
     private var pendingInviteLink: String?
     private var currentSessionTitle: String = ""
+    private var currentSessionAddress: String = ""
+    private var currentHostSettings: [String: Any] = [:]
     private var currentSwapCmdCtrl: Bool = false
     private var currentPrintMode: String = "print"
     private var currentMode: String = "office"
@@ -249,6 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         self.currentSessionTitle = displayName
+        self.currentSessionAddress = targetAddr
+        self.currentHostSettings = settingsDict
         self.currentSwapCmdCtrl = swapCmdCtrl
         self.currentPrintMode = settingsDict["print_mode"] as? String ?? "print"
         self.currentMode = settingsDict["mode"] as? String ?? "office"
@@ -368,6 +372,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.currentSoundMuted = muted
             self.audioEngine?.isMuted = muted
             for (_, w) in self.displayWindows { w.updateSoundMuted(muted) }
+            self.persistCurrentHostSettings(["audio": !muted])
+        }
+        win.onModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.currentMode = mode
+            for (_, w) in self.displayWindows {
+                w.isGameMode = (mode == "game")
+            }
+            self.persistCurrentHostSettings(["mode": mode])
+        }
+        win.onBitratePolicyChanged = { [weak self] policy in
+            guard let self else { return }
+            self.currentBitratePolicy = policy
+            for (_, w) in self.displayWindows { w.bitratePolicy = policy }
+            self.persistCurrentHostSettings(["bitrate_policy": policy])
+        }
+        win.onSwapCmdCtrlChanged = { [weak self] swap in
+            guard let self else { return }
+            self.currentSwapCmdCtrl = swap
+            for (_, w) in self.displayWindows { w.swapCmdCtrl = swap }
+            self.persistCurrentHostSettings(["swap_cmd_ctrl": swap])
+        }
+        win.onPrimaryDisplaySwitched = { [weak self] displayId in
+            self?.persistCurrentHostSettings(["display": Int(displayId)])
         }
         win.onMicToggle = { [weak self, weak session] enabled in
             guard let self, let session else { return }
@@ -394,6 +422,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 vdWidth: vdW,
                 vdHeight: vdH
             )
+            var patch: [String: Any] = [
+                "vd_count": Int(self.currentVdCount),
+                "physical_off": self.currentPhysicalOff,
+                "block_input": self.currentBlockInput,
+            ]
+            if vdW > 0 && vdH > 0 {
+                patch["vd_width"] = Int(vdW)
+                patch["vd_height"] = Int(vdH)
+            }
+            self.persistCurrentHostSettings(patch)
         }
         win.onOpenNewWindow = { [weak self, weak session] displayId in
             guard let self, let session else { return }
@@ -416,11 +454,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 vdWidth: 1920,
                 vdHeight: 1080
             )
+            self.persistCurrentHostSettings(["vd_count": Int(self.currentVdCount)])
         }
         win.onTransportChanged = { [weak self, weak session] pref in
             guard let self, let session else { return }
             self.currentTransportPref = pref
             for (_, w) in self.displayWindows { w.transportPref = pref }
+            self.persistCurrentHostSettings(["transport": pref])
             session.setTransport(pref)
         }
         win.onTakeControl = { [weak session] kick in
@@ -430,6 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let session else { return }
             self.currentSharedFolders = folders
             for (_, w) in self.displayWindows { w.sharedFolders = folders }
+            self.persistCurrentHostSettings(["shared_folders": folders])
             if let data = try? JSONSerialization.data(withJSONObject: folders),
                let json = String(data: data, encoding: .utf8) {
                 session.updateSharedFolders(json: json)
@@ -542,6 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let serverName = ev["server_name"] as? String ?? actualAddr
             let fp = ev["fingerprint"] as? String ?? ""
             let via = ev["transport"] as? String ?? "udp"
+            self.currentSessionAddress = actualAddr
             self.currentActiveTransport = via
             self.currentSessionTitle = serverName
             let reqObj: [String: Any] = ["address": actualAddr, "server_name": serverName, "fingerprint": fp]
@@ -741,6 +783,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopSession()
         default:
             break
+        }
+    }
+
+    private func persistCurrentHostSettings(_ patch: [String: Any]) {
+        guard !currentSessionAddress.isEmpty else { return }
+        for (k, v) in patch {
+            currentHostSettings[k] = v
+        }
+        let reqObj: [String: Any] = [
+            "address": currentSessionAddress,
+            "defaults": currentHostSettings,
+        ]
+        guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
+              let reqJson = String(data: reqData, encoding: .utf8) else { return }
+        let rawState = appClient.call(cmd: "save_defaults", argsJson: reqJson)
+        if let sd = rawState.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+           let stateObj = parsed["data"] {
+            launcher.emit(event: "state", payload: stateObj)
         }
     }
 

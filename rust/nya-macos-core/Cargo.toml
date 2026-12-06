@@ -13,12 +13,10 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 nya-proto = { path = "../../../common/crates/nya-proto" }
 nya-transport = { path = "../../../common/crates/nya-transport" }
-nya-jitter = { path = "../../../common/crates/nya-jitter" }
 
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
-tracing-appender = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
