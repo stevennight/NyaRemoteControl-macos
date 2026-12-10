@@ -1,6 +1,6 @@
 [package]
 name = "nya-host-core"
-description = "Shared macOS host configuration, pairing store and Unix domain socket control protocol"
+description = "Shared macOS host configuration, pairing store, QR invite, launchd service installer and Unix socket control protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ nya-proto = { path = "../../../common/crates/nya-proto" }
 nya-transport = { path = "../../../common/crates/nya-transport" }
 
 anyhow = "1"
+if-addrs = "0.13"
+libc = "0.2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

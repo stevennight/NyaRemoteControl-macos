@@ -46,6 +46,7 @@ targets:
       - sdk: CoreHaptics.framework
       - sdk: ServiceManagement.framework
       - sdk: Security.framework
+      - sdk: LocalAuthentication.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nyaremote.client
@@ -55,7 +56,7 @@ targets:
       path: macos/App/Info.plist
       properties:
         CFBundleDisplayName: NyaRemoteControl
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "0.2.0"
         CFBundleURLTypes:
           - CFBundleURLName: com.nyaremote.pair
             CFBundleURLSchemes:
@@ -77,6 +78,10 @@ targets:
       - sdk: CoreVideo.framework
       - sdk: CoreGraphics.framework
       - sdk: IOKit.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: AVFoundation.framework
+      - sdk: Metal.framework
 
   NyaMacCoreTests:
     type: bundle.unit-test

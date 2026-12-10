@@ -60,7 +60,16 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
     var onInviteConfirm: ((Bool) -> Void)?
     var onPinChangedRetry: ((Bool) -> Void)?
     var onHostCommand: ((String, [String: Any], @escaping (Result<Any, Error>) -> Void) -> Void)?
+    var onElevateRequest: ((@escaping (Result<Void, Error>) -> Void) -> Void)?
+    var onWindowHiddenOrClosed: (() -> Void)?
     var closeToTray: Bool = true
+    private var initialStartPage: String? = {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--page"), idx + 1 < args.count {
+            return args[idx + 1]
+        }
+        return nil
+    }()
 
     init(appClient: NyaAppClient, webRoot: URL) {
         self.appClient = appClient
@@ -108,6 +117,7 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        onWindowHiddenOrClosed?()
         if closeToTray {
             sender.orderOut(nil)
             return false
@@ -177,6 +187,23 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
         }
 
         switch cmd {
+        case "start_page":
+            let p = initialStartPage
+            initialStartPage = nil
+            reply(id: id, ok: true, data: p ?? NSNull())
+        case "relaunch_elevated":
+            if let elevate = onElevateRequest {
+                elevate { [weak self] res in
+                    switch res {
+                    case .success:
+                        self?.reply(id: id, ok: true, data: NSNull())
+                    case .failure(let err):
+                        self?.reply(id: id, ok: false, error: err.localizedDescription)
+                    }
+                }
+            } else {
+                reply(id: id, ok: false, error: "当前不支持解锁操作")
+            }
         case "connect":
             if let dict = args as? [String: Any], let addr = dict["address"] as? String {
                 onConnectRequest?(addr, dict["name"] as? String)

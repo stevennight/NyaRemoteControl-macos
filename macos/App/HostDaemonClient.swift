@@ -1,18 +1,30 @@
 import Foundation
 
-/// Unix domain socket client talking to `nya-host-daemon` (`/var/run/nyaremote-control.sock`)
-/// to power the "本机" (Host) management page inside `common/web`.
+/// Unix domain socket client talking to `nya-host-daemon` (`/var/run/nyaremote-control.sock`,
+/// with `/tmp/nyaremote-control.sock` fallback for standalone development mode).
 final class HostDaemonClient {
     private let socketPaths: [String]
 
-    init(socketPaths: [String] = ["/tmp/nyaremote-control.sock", "/var/run/nyaremote-control.sock"]) {
+    init(socketPaths: [String] = ["/var/run/nyaremote-control.sock", "/tmp/nyaremote-control.sock"]) {
         self.socketPaths = socketPaths
+    }
+
+    var isReachable: Bool {
+        if case .success = send(cmd: "status_public") {
+            return true
+        }
+        return false
     }
 
     func send(cmd: String, args: [String: Any] = [:]) -> Result<Any, Error> {
         for path in socketPaths {
+            guard FileManager.default.fileExists(atPath: path) else { continue }
             let res = sendOnce(socketPath: path, cmd: cmd, args: args)
             if case .success = res {
+                return res
+            }
+            if case .failure(let err as NSError) = res, err.code == 5 {
+                // Daemon answered with an explicit application error; don't fall through.
                 return res
             }
         }
@@ -25,6 +37,10 @@ final class HostDaemonClient {
             return .failure(NSError(domain: "HostDaemon", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建 Unix Socket"]))
         }
         defer { close(fd) }
+
+        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -52,12 +68,31 @@ final class HostDaemonClient {
             return .failure(NSError(domain: "HostDaemon", code: 3, userInfo: [NSLocalizedDescriptionKey: "请求编码失败"]))
         }
         line.append("\n")
-        _ = line.withCString { Darwin.write(fd, $0, strlen($0)) }
+        let written = line.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var off = 0
+            while off < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: off), buf.count - off)
+                if n <= 0 { return false }
+                off += n
+            }
+            return true
+        } ?? false
+        guard written else {
+            return .failure(NSError(domain: "HostDaemon", code: 3, userInfo: [NSLocalizedDescriptionKey: "发送控制命令失败"]))
+        }
 
-        var buf = [UInt8](repeating: 0, count: 65536)
-        let n = Darwin.read(fd, &buf, buf.count)
-        guard n > 0,
-              let obj = try? JSONSerialization.jsonObject(with: Data(buf[0..<n])) as? [String: Any] else {
+        // Read until newline so large responses (e.g. inline QR SVG) never get truncated.
+        var acc = Data()
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        while acc.count < 512 * 1024 {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            acc.append(chunk, count: n)
+            if acc.contains(0x0A) { break }
+        }
+        guard !acc.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: acc) as? [String: Any] else {
             return .failure(NSError(domain: "HostDaemon", code: 4, userInfo: [NSLocalizedDescriptionKey: "未收到服务响应"]))
         }
         if obj["ok"] as? Bool == true {

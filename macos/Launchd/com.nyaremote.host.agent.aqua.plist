@@ -8,7 +8,7 @@
     <string>Aqua</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/NyaRemoteControl.app/Contents/Helpers/nya-host-agent</string>
+        <string>/Applications/NyaRemoteControl.app/Contents/Helpers/NyaHostAgent.app/Contents/MacOS/nya-host-agent</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

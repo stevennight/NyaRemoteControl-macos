@@ -38,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingOpenNewVirtualWindow: Bool = false
     private var virtualResizeTimer: Timer?
     private var clientStatsTimer: Timer?
+    private var hostPollTimer: Timer?
+    private var lastPushedHostSnapJson: String = ""
     private var decodedFramesThisSec: UInt32 = 0
     private var lastDecodeMs: Float = 0
     private var statsLock = NSLock()
@@ -117,21 +119,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.startSession(address: addr, name: title.isEmpty ? nil : title)
             }
         }
+        self.hostService.onSnapshotChanged = { [weak self] in
+            self?.pushHostSnapshotIfChanged(force: true)
+        }
+        self.hostService.onJobFinished = { [weak self] label, ok in
+            self?.launcher.emit(event: "host.job", payload: ["label": label, "ok": ok])
+        }
+        self.hostService.onInstallProgress = { [weak self] progress in
+            self?.launcher.emit(event: "host.install", payload: progress)
+        }
+        self.hostService.onNeedPermissionsOnboarding = { [weak self] in
+            self?.presentPermissionsOnboardingWizard()
+        }
+
+        self.launcher.onWindowHiddenOrClosed = { [weak self] in
+            // Auto-lock pairing code & host settings whenever the main window is closed/hidden to menu bar.
+            self?.hostService.lock()
+        }
+        self.launcher.onElevateRequest = { [weak self] done in
+            guard let self else { return }
+            self.hostService.unlockWithBiometricsOrPassword(completion: done)
+        }
         self.launcher.onHostCommand = { [weak self] cmd, args, done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard let self else { return }
-                if cmd == "snapshot" {
-                    done(.success(self.buildHostSnapshot()))
-                    return
-                }
-                let res = self.hostService.handle(cmd: cmd, args: args)
+            guard let self else { return }
+            self.hostService.handle(cmd: cmd, args: args) { [weak self] res in
                 done(res)
-                if case .success = res {
-                    self.launcher.emit(event: "host:snapshot", payload: self.buildHostSnapshot())
+                if cmd != "snapshot" {
+                    self?.pushHostSnapshotIfChanged(force: true)
                 }
             }
         }
         self.launcher.showWindow(nil)
+
+        self.hostPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, self.launcher.window?.isVisible == true else { return }
+            DispatchQueue.global(qos: .utility).async {
+                self.pushHostSnapshotIfChanged(force: false)
+            }
+        }
 
         self.tray = TrayController(
             onShow: { [weak self] in
@@ -140,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onQuit: { [weak self] in
                 self?.stopSession()
-                self?.hostService.stopLocalHostProcesses()
+                self?.hostService.lock()
                 self?.launcher.closeToTray = false
                 NSApp.terminate(nil)
             }
@@ -163,69 +188,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func buildHostSnapshot() -> [String: Any] {
-        let computer = Host.current().localizedName ?? "Mac"
-        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/NyaRemoteControl").path
-        let defaultCfg: [String: Any] = [
-            "port": 47100,
-            "bind": "::",
-            "name": "",
-            "encoder": "videotoolbox",
-            "office_bitrate_kbps": 0,
-            "game_bitrate_kbps": 0,
-            "max_fps": 120,
-            "audio": true,
-            "log_level": "info",
-            "check_updates": true,
-            "public_address": "",
-        ]
-        if case .success(let val) = hostDaemon.send(cmd: "status"),
-           let dict = val as? [String: Any] {
-            return [
-                "elevated": true,
-                "computer": computer,
-                "version": "0.1.0",
-                "svc": "running",
-                "live": true,
-                "points_here": true,
-                "status": [
-                    "server_version": dict["server_version"] as? String ?? "0.1.0",
-                    "listen": dict["listen"] as? String ?? "",
-                    "listen_error": "",
-                    "host": NSNull(),
-                    "session": NSNull(),
-                    "viewers": [],
-                    "recent": [],
-                ],
-                "code": dict["pairing_code"] as? String ?? "",
-                "fingerprint": dict["fingerprint"] as? String ?? "",
-                "invite": NSNull(),
-                "config": dict["config"] ?? defaultCfg,
-                "encoders": ["videotoolbox", "software"],
-                "clients": dict["clients"] ?? [],
-                "load_error": NSNull(),
-                "busy": NSNull(),
-                "log_dir": logDir,
-            ]
+    private func pushHostSnapshotIfChanged(force: Bool) {
+        let snap = hostService.buildSnapshot()
+        if let data = try? JSONSerialization.data(withJSONObject: snap, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            if !force && json == lastPushedHostSnapJson {
+                return
+            }
+            lastPushedHostSnapJson = json
         }
-        return [
-            "elevated": true,
-            "computer": computer,
-            "version": "0.1.0",
-            "svc": "not_installed",
-            "live": false,
-            "points_here": NSNull(),
-            "status": NSNull(),
-            "code": "",
-            "fingerprint": "",
-            "invite": NSNull(),
-            "config": defaultCfg,
-            "encoders": ["videotoolbox", "software"],
-            "clients": [],
-            "load_error": NSNull(),
-            "busy": NSNull(),
-            "log_dir": logDir,
-        ]
+        launcher.emit(event: "host.snapshot", payload: snap)
+    }
+
+    /// Step-by-step guided wizard shown right after enabling macOS remote control
+    /// if Screen Recording or Accessibility permissions are not yet granted.
+    private func presentPermissionsOnboardingWizard() {
+        NSApp.activate(ignoringOtherApps: true)
+        if !CGPreflightScreenCaptureAccess() {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "第 1 步（共 2 步）：开启“屏幕录制”权限"
+            alert.informativeText = "为了让远程电脑看到这台 Mac 的画面和听到系统声音，请在接下来的“系统设置 → 隐私与安全性 → 屏幕录制”中打开 NyaRemoteControl（及 NyaHostAgent）的开关。"
+            alert.addButton(withTitle: "打开“屏幕录制”设置")
+            alert.addButton(withTitle: "稍后开启")
+            if alert.runModal() == .alertFirstButtonReturn {
+                hostService.openSystemPermissionPane(kind: "screen_recording")
+            }
+        }
+        if !AXIsProcessTrusted() {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "第 2 步（共 2 步）：开启“辅助功能（控制键鼠）”权限"
+            alert.informativeText = "为了让远程电脑操作这台 Mac 的鼠标和键盘，请在“系统设置 → 隐私与安全性 → 辅助功能”中打开 NyaRemoteControl（及 NyaHostAgent）的开关。"
+            alert.addButton(withTitle: "打开“辅助功能”设置")
+            alert.addButton(withTitle: "完成")
+            if alert.runModal() == .alertFirstButtonReturn {
+                hostService.openSystemPermissionPane(kind: "accessibility")
+            }
+        }
+        pushHostSnapshotIfChanged(force: true)
     }
 
     private func resolveWebRoot() -> URL {
@@ -817,8 +818,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func checkForUpdatesInBackground() {
         guard let url = URL(string: "https://api.github.com/repos/stevennight/NyaRemoteControl-macos/releases/latest") else { return }
+        let localVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
         var req = URLRequest(url: url, timeoutInterval: 8)
-        req.setValue("NyaRemoteControl-macos/0.1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("NyaRemoteControl-macos/\(localVer)", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -826,7 +828,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tag = obj["tag_name"] as? String else { return }
             let remoteVer = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            let localVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
             if remoteVer != localVer && !remoteVer.isEmpty {
                 let htmlUrl = obj["html_url"] as? String ?? "https://github.com/stevennight/NyaRemoteControl-macos/releases"
                 ClientLogger.log("[Update] New version available: \(remoteVer) (local \(localVer))")

@@ -48,6 +48,7 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("Security"),
+                .linkedFramework("LocalAuthentication"),
             ]
         ),
         .executableTarget(
@@ -64,6 +65,10 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Security"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("Metal"),
             ]
         ),
         .executableTarget(
