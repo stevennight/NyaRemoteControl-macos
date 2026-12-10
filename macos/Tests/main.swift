@@ -197,4 +197,115 @@ func verifyOpus10msRoundTrip() {
 
 verifyOpus10msRoundTrip()
 
-print("All 7 Swift NyaMacCore tests passed.")
+// 8. AV1 OBU Sequence Header parser + real VideoToolbox AV1 session creation
+do {
+    // Minimal valid AV1 OBU_SEQUENCE_HEADER:
+    // header=0x0A (obu_type=1, has_size=1), size=10
+    // seq_profile=0 (3b), still_picture=0 (1b), reduced_still_picture_header=1 (1b),
+    // seq_level_idx_0=8 (5b -> level 4.0), frame_width_bits_minus_1=10 (4b -> 11b),
+    // frame_height_bits_minus_1=10 (4b -> 11b), max_frame_width_minus_1=1919 (11b),
+    // max_frame_height_minus_1=1079 (11b), superblock/filter/intra=000 (3b),
+    // superres/cdef/restoration=000 (3b), high_bitdepth=0 (1b), mono=0 (1b),
+    // color_desc_present=0 (1b), color_range=0 (1b), chroma_sample_pos=00 (2b),
+    // film_grain=0 (1b), trailing_one=1 (1b) + zero padding -> 54 bits = 7 bytes.
+    func packBits(_ items: [(UInt32, Int)]) -> [UInt8] {
+        var bits: [UInt8] = []
+        for (val, count) in items {
+            for i in stride(from: count - 1, through: 0, by: -1) {
+                bits.append(UInt8((val >> i) & 1))
+            }
+        }
+        while bits.count % 8 != 0 { bits.append(0) }
+        var out: [UInt8] = []
+        for i in stride(from: 0, to: bits.count, by: 8) {
+            var b: UInt8 = 0
+            for j in 0..<8 { b = (b << 1) | bits[i + j] }
+            out.append(b)
+        }
+        return out
+    }
+
+    // Spec-conformant AV1 video OBU_SEQUENCE_HEADER (still_picture=0, reduced_still_picture_header=0, 1920x1080 Main 8-bit 4:2:0)
+    let seqPayload = packBits([
+        (0, 3),    // seq_profile = 0 (Main)
+        (0, 1),    // still_picture = 0
+        (0, 1),    // reduced_still_picture_header = 0
+        (0, 1),    // timing_info_present_flag = 0
+        (0, 1),    // initial_display_delay_present_flag = 0
+        (0, 5),    // operating_points_cnt_minus_1 = 0 (1 operating point)
+        (0, 12),   // operating_point_idc[0] = 0
+        (8, 5),    // seq_level_idx[0] = 8 (4.0)
+        (0, 1),    // seq_tier[0] = 0 (present because level > 7)
+        (10, 4),   // frame_width_bits_minus_1 = 10 (11 bits)
+        (10, 4),   // frame_height_bits_minus_1 = 10 (11 bits)
+        (1919, 11),// max_frame_width_minus_1 = 1919 -> 1920
+        (1079, 11),// max_frame_height_minus_1 = 1079 -> 1080
+        (0, 1),    // frame_id_numbers_present_flag = 0
+        (0, 1),    // use_128x128_superblock = 0
+        (0, 1),    // enable_filter_intra = 0
+        (0, 1),    // enable_intra_edge_filter = 0
+        (0, 1),    // enable_interintra_compound = 0
+        (0, 1),    // enable_masked_compound = 0
+        (0, 1),    // enable_warped_motion = 0
+        (0, 1),    // enable_dual_filter = 0
+        (0, 1),    // enable_order_hint = 0
+        (1, 1),    // seq_choose_screen_content_tools = 1
+        (1, 1),    // seq_choose_integer_mv = 1
+        (0, 1),    // enable_superres = 0
+        (1, 1),    // enable_cdef = 1
+        (0, 1),    // enable_restoration = 0
+        (0, 1),    // high_bitdepth = 0 (8-bit)
+        (0, 1),    // monochrome = 0
+        (0, 1),    // color_description_present = 0
+        (0, 1),    // color_range = 0
+        (0, 2),    // chroma_sample_position = 0
+        (0, 1),    // separate_uv_delta_q = 0
+        (0, 1),    // film_grain_params_present = 0
+        (1, 1),    // trailing_one_bit
+    ])
+    var obu = Data([0x0A, UInt8(seqPayload.count)])
+    obu.append(contentsOf: seqPayload)
+
+    guard let info = Av1ObuParser.extractSequenceHeader(from: obu) else {
+        expect(false, "Av1ObuParser failed to parse valid sequence header")
+        exit(1)
+    }
+    expect(info.width == 1920 && info.height == 1080, "Expected 1920x1080, got \(info.width)x\(info.height)")
+    expect(info.seqProfile == 0 && info.seqLevelIdx0 == 8, "Unexpected AV1 profile/level")
+    expect(info.av1C.count == 4 + obu.count && info.av1C[0] == 0x81, "Invalid av1C box")
+
+    let caps = VideoToolboxDecoder.probeCapabilities()
+    if caps.av1 {
+        var desc: CMVideoFormatDescription?
+        let atoms: [CFString: Any] = ["av1C" as CFString: info.av1C]
+        let ext: [CFString: Any] = [kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms]
+        let st = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: VideoToolboxDecoder.av1CodecType,
+            width: info.width,
+            height: info.height,
+            extensions: ext as CFDictionary,
+            formatDescriptionOut: &desc
+        )
+        expect(st == noErr && desc != nil, "CMVideoFormatDescriptionCreate('av01') failed: \(st)")
+        var vt: VTDecompressionSession?
+        let vtSt = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: desc!,
+            decoderSpecification: [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true] as CFDictionary,
+            imageBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferMetalCompatibilityKey: true,
+            ] as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &vt
+        )
+        expect(vtSt == noErr && vt != nil, "VTDecompressionSessionCreate(AV1) failed: \(vtSt)")
+        if let vt { VTDecompressionSessionInvalidate(vt) }
+        print("PASS testAv1ObuParserAndVideoToolboxSession: \(info.width)x\(info.height), hwAV1=true")
+    } else {
+        print("PASS testAv1ObuParser: \(info.width)x\(info.height), hwAV1=false (CPU has no AV1 HW)")
+    }
+}
+
+print("All 8 Swift NyaMacCore tests passed.")

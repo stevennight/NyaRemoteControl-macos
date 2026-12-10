@@ -187,6 +187,15 @@ impl AppController {
                 cfg.save(&self.data_dir).map_err(|e| format!("保存失败：{e:#}"))?;
                 Ok(self.state_from_cfg(&cfg))
             }
+            "clear_fingerprint" => {
+                let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
+                let mut cfg = self.cfg.lock().unwrap();
+                if let Some(h) = cfg.hosts.iter_mut().find(|h| h.address == addr) {
+                    h.fingerprint.clear();
+                }
+                cfg.save(&self.data_dir).map_err(|e| format!("保存失败：{e:#}"))?;
+                Ok(self.state_from_cfg(&cfg))
+            }
             "effective_settings" => {
                 let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
                 let cfg = self.cfg.lock().unwrap();

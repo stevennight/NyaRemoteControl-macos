@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import WebKit
 import NyaMacCore
 
@@ -57,6 +58,7 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
     var onSubmitPairingCode: ((String?) -> Void)?
     var onAcceptFingerprint: ((Bool) -> Void)?
     var onInviteConfirm: ((Bool) -> Void)?
+    var onPinChangedRetry: ((Bool) -> Void)?
     var onHostCommand: ((String, [String: Any], @escaping (Result<Any, Error>) -> Void) -> Void)?
     var closeToTray: Bool = true
 
@@ -199,8 +201,27 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
             reply(id: id, ok: true, data: NSNull())
         case "pin_changed":
             let retry = (args as? [String: Any])?["retry"] as? Bool ?? false
-            if !retry { onCancelConnect?() }
+            onPinChangedRetry?(retry)
             reply(id: id, ok: true, data: NSNull())
+        case "set_close_to_tray":
+            let on = (args as? [String: Any])?["on"] as? Bool ?? true
+            self.closeToTray = on
+            forwardToAppClient(id: id, cmd: cmd, args: args)
+        case "set_autostart":
+            let on = (args as? [String: Any])?["on"] as? Bool ?? false
+            if #available(macOS 13.0, *) {
+                do {
+                    if on {
+                        try SMAppService.mainApp.register()
+                    } else {
+                        try SMAppService.mainApp.unregister()
+                    }
+                    ClientLogger.log("[Autostart] SMAppService set to \(on)")
+                } catch {
+                    ClientLogger.log("[Autostart] SMAppService error: \(error.localizedDescription)")
+                }
+            }
+            forwardToAppClient(id: id, cmd: cmd, args: args)
         case "clipboard_link":
             if let str = NSPasteboard.general.string(forType: .string),
                NyaAppClient.parseInvite(str) != nil {
@@ -229,15 +250,19 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
             NSWorkspace.shared.open(logs)
             reply(id: id, ok: true, data: NSNull())
         default:
-            let argsJson = Self.jsonString(args)
-            let raw = appClient.call(cmd: cmd, argsJson: argsJson)
-            if let rData = raw.data(using: .utf8),
-               let parsed = try? JSONSerialization.jsonObject(with: rData) as? [String: Any] {
-                let ok = parsed["ok"] as? Bool ?? false
-                reply(id: id, ok: ok, data: parsed["data"], error: parsed["error"] as? String)
-            } else {
-                reply(id: id, ok: false, error: "内部响应解析失败")
-            }
+            forwardToAppClient(id: id, cmd: cmd, args: args)
+        }
+    }
+
+    private func forwardToAppClient(id: Int64, cmd: String, args: Any) {
+        let argsJson = Self.jsonString(args)
+        let raw = appClient.call(cmd: cmd, argsJson: argsJson)
+        if let rData = raw.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: rData) as? [String: Any] {
+            let ok = parsed["ok"] as? Bool ?? false
+            reply(id: id, ok: ok, data: parsed["data"], error: parsed["error"] as? String)
+        } else {
+            reply(id: id, ok: false, error: "内部响应解析失败")
         }
     }
 

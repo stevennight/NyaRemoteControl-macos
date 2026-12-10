@@ -4,8 +4,10 @@ import CoreMedia
 import CoreVideo
 
 /// Hardware video decoder backed by Apple VideoToolbox.
-/// Currently implements & tests H.264 and HEVC (8-bit 4:2:0 and 10-bit HDR10).
+/// Implements & verifies H.264, HEVC (8-bit 4:2:0 and 10-bit HDR10), and AV1 hardware decode.
 public final class VideoToolboxDecoder {
+    public static let av1CodecType: CMVideoCodecType = 0x61763031 // 'av01'
+
     public struct Capabilities {
         public let hevc: Bool
         public let av1: Bool
@@ -15,6 +17,7 @@ public final class VideoToolboxDecoder {
         public var summary: String {
             var parts = ["H.264"]
             if hevc { parts.append("HEVC") }
+            if av1 { parts.append("AV1") }
             if tenBit { parts.append("HDR10") }
             return "Apple VideoToolbox (" + parts.joined(separator: " / ") + ")"
         }
@@ -22,8 +25,9 @@ public final class VideoToolboxDecoder {
 
     public static func probeCapabilities() -> Capabilities {
         let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+        let av1 = VTIsHardwareDecodeSupported(av1CodecType)
         // Only advertise codecs & chroma formats that are actually implemented and verified.
-        return Capabilities(hevc: hevc, av1: false, yuv444: false, tenBit: hevc)
+        return Capabilities(hevc: hevc, av1: av1, yuv444: false, tenBit: hevc || av1)
     }
 
     private var session: VTDecompressionSession?
@@ -32,10 +36,11 @@ public final class VideoToolboxDecoder {
     private var currentHdr: Bool = false
     private var frameCounter: Int64 = 0
 
-    // Cached parameter sets for H.264 / HEVC
+    // Cached parameter sets for H.264 / HEVC / AV1
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private var av1SeqInfo: Av1ObuParser.SequenceInfo?
 
     public var onFrameDecoded: ((CVPixelBuffer, Bool) -> Void)?
     public var onError: ((String) -> Void)?
@@ -58,9 +63,22 @@ public final class VideoToolboxDecoder {
     public func decode(payload: Data, codec: UInt32, chroma: UInt32, hdr: Bool) {
         if codec != currentCodec || hdr != currentHdr {
             invalidate()
-            vps = nil; sps = nil; pps = nil
+            vps = nil; sps = nil; pps = nil; av1SeqInfo = nil
             currentCodec = codec
             currentHdr = hdr
+        }
+
+        // AV1 uses low-overhead OBU bitstreams (not Annex-B NAL units).
+        if codec == 3 {
+            if let seq = Av1ObuParser.extractSequenceHeader(from: payload) {
+                if av1SeqInfo != seq || session == nil {
+                    av1SeqInfo = seq
+                    rebuildAv1Session(seq: seq, hdr: hdr)
+                }
+            }
+            guard let session = session, let formatDesc = formatDesc, !payload.isEmpty else { return }
+            submitSample(payload, formatDesc: formatDesc, session: session, hdr: hdr)
+            return
         }
 
         let nals = AnnexBParser.splitNalUnits(payload)
@@ -171,6 +189,27 @@ public final class VideoToolboxDecoder {
             return
         }
         createSession(formatDesc: desc, hdr: hdr)
+    }
+
+    private func rebuildAv1Session(seq: Av1ObuParser.SequenceInfo, hdr: Bool) {
+        var desc: CMVideoFormatDescription?
+        let atoms: [CFString: Any] = ["av1C" as CFString: seq.av1C]
+        let extensions: [CFString: Any] = [
+            kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
+        ]
+        let status = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: Self.av1CodecType,
+            width: seq.width,
+            height: seq.height,
+            extensions: extensions as CFDictionary,
+            formatDescriptionOut: &desc
+        )
+        guard status == noErr, let desc else {
+            onError?("AV1 format description failed: \(status)")
+            return
+        }
+        createSession(formatDesc: desc, hdr: hdr || seq.highBitdepth)
     }
 
     private func createSession(formatDesc: CMVideoFormatDescription, hdr: Bool) {

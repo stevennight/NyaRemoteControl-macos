@@ -52,10 +52,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.dataDir = dirUrl.path
 
         let caps = VideoToolboxDecoder.probeCapabilities()
+        ClientLogger.log("[App] Launching NyaRemoteControl macOS, decode=\(caps.summary)")
         self.appClient = NyaAppClient(dataDir: dataDir, decodeSummary: caps.summary)
 
         let webRoot = resolveWebRoot()
         self.launcher = WebUiWindowController(appClient: appClient, webRoot: webRoot)
+
+        // Sync initial close_to_tray & check_updates settings from config.toml
+        let initRaw = appClient.call(cmd: "state", argsJson: "null")
+        if let sd = initRaw.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+           let st = root["data"] as? [String: Any] {
+            self.launcher.closeToTray = st["close_to_tray"] as? Bool ?? true
+            if st["check_updates"] as? Bool ?? true {
+                checkForUpdatesInBackground()
+            }
+        }
         self.launcher.onConnectRequest = { [weak self] addr, name in
             self?.startSession(address: addr, name: name)
         }
@@ -86,6 +98,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.launcher.emit(event: "connect", payload: ["phase": "idle"])
             if ok, let link {
                 self.startSession(address: link, name: nil)
+            }
+        }
+        self.launcher.onPinChangedRetry = { [weak self] retry in
+            guard let self else { return }
+            let addr = self.currentSessionAddress
+            let title = self.currentSessionTitle
+            self.stopSession()
+            self.launcher.emit(event: "connect", payload: ["phase": "idle"])
+            if retry, !addr.isEmpty {
+                let clearReq = "{\"address\":\"\(addr)\"}"
+                let rawState = self.appClient.call(cmd: "clear_fingerprint", argsJson: clearReq)
+                if let sd = rawState.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: sd) as? [String: Any],
+                   let stateObj = parsed["data"] {
+                    self.launcher.emit(event: "state", payload: stateObj)
+                }
+                self.startSession(address: addr, name: title.isEmpty ? nil : title)
             }
         }
         self.launcher.onHostCommand = { [weak self] cmd, args, done in
@@ -498,12 +527,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dec = VideoToolboxDecoder()
         var loggedFirstDecode = false
         dec.onError = { msg in
-            NSLog("[NyaVideo slot=%u] decode error: %@", slot, msg)
+            ClientLogger.log("[NyaVideo slot=\(slot)] decode error: \(msg)")
         }
         dec.onFrameDecoded = { [weak self, weak win] pb, hdr in
             if !loggedFirstDecode {
                 loggedFirstDecode = true
-                NSLog("[NyaVideo slot=%u] first frame decoded: %dx%d hdr=%d", slot, CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), hdr ? 1 : 0)
+                ClientLogger.log("[NyaVideo slot=\(slot)] first frame decoded: \(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)) hdr=\(hdr)")
             }
             if let self {
                 self.statsLock.lock()
@@ -784,6 +813,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             break
         }
+    }
+
+    private func checkForUpdatesInBackground() {
+        guard let url = URL(string: "https://api.github.com/repos/stevennight/NyaRemoteControl-macos/releases/latest") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue("NyaRemoteControl-macos/0.1.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = obj["tag_name"] as? String else { return }
+            let remoteVer = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+            let localVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+            if remoteVer != localVer && !remoteVer.isEmpty {
+                let htmlUrl = obj["html_url"] as? String ?? "https://github.com/stevennight/NyaRemoteControl-macos/releases"
+                ClientLogger.log("[Update] New version available: \(remoteVer) (local \(localVer))")
+                self.launcher.emit(event: "update", payload: ["version": remoteVer, "url": htmlUrl])
+            }
+        }.resume()
     }
 
     private func persistCurrentHostSettings(_ patch: [String: Any]) {
