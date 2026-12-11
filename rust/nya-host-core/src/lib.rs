@@ -49,6 +49,7 @@ pub mod agent_tag {
 }
 
 pub const ENCODERS: &[&str] = &["auto", "videotoolbox", "software"];
+pub const RELAY_TRANSPORTS: &[&str] = &["auto", "udp", "tcp"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -68,6 +69,7 @@ pub struct HostConfig {
     pub sync_client_relays: bool,
     pub relays: Vec<nya_transport::RelayNodeConfig>,
     pub discovery_key: String,
+    pub relay_transport: String,
 }
 
 impl Default for HostConfig {
@@ -88,6 +90,7 @@ impl Default for HostConfig {
             sync_client_relays: true,
             relays: Vec::new(),
             discovery_key: String::new(),
+            relay_transport: "auto".into(),
         }
     }
 }
@@ -155,6 +158,10 @@ impl HostConfig {
         }
         if !ENCODERS.contains(&self.encoder.as_str()) {
             bail!("不支持的编码器 {}（可选：{}）", self.encoder, ENCODERS.join(", "));
+        }
+        let rt = self.relay_transport.trim().to_ascii_lowercase();
+        if !rt.is_empty() && !RELAY_TRANSPORTS.contains(&rt.as_str()) {
+            bail!("不支持的中继传输方式 {}（可选：{}）", self.relay_transport, RELAY_TRANSPORTS.join(", "));
         }
         Ok(())
     }

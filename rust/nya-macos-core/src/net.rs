@@ -134,9 +134,16 @@ fn build_start_stream(cfg: &StartConfig, slot: u32, display_id: u32) -> pb::Star
     }
 }
 
+const BAD_LOSS_PCT: f32 = 10.0;
+const BAD_FOR: Duration = Duration::from_secs(20);
+
 enum LoopOutcome {
     UserQuit,
-    SwitchTransport { learned_fp: Option<String>, last_addr: Option<String> },
+    SwitchTransport {
+        learned_fp: Option<String>,
+        last_addr: Option<String>,
+        prefer_tcp_reason: Option<String>,
+    },
     Dropped { err: anyhow::Error, learned_fp: Option<String>, last_addr: Option<String> },
     Fatal(anyhow::Error),
 }
@@ -155,9 +162,12 @@ pub async fn run(
     }
     let mut ever_connected = false;
     let mut attempt: u32 = 0;
+    let mut prefer_tcp_until: Option<std::time::Instant> = None;
+    let mut tcp_hold = Duration::from_secs(600);
 
     loop {
-        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected).await {
+        let prefer_tcp = prefer_tcp_until.is_some_and(|t| std::time::Instant::now() < t);
+        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected, prefer_tcp).await {
             LoopOutcome::UserQuit => {
                 shared.emit(json!({ "type": "disconnected", "reason": "" }));
                 return;
@@ -167,7 +177,11 @@ pub async fn run(
                 shared.emit(json!({ "type": "disconnected", "reason": format!("{e:#}") }));
                 return;
             }
-            LoopOutcome::SwitchTransport { learned_fp, last_addr } => {
+            LoopOutcome::SwitchTransport {
+                learned_fp,
+                last_addr,
+                prefer_tcp_reason,
+            } => {
                 if let Some(fp) = learned_fp {
                     cfg.fingerprint = fp;
                 }
@@ -175,9 +189,20 @@ pub async fn run(
                     cfg.address = a;
                     cfg.addresses.clear();
                 }
-                ever_connected = true;
-                attempt = 0;
-                shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": "切换传输方式" }));
+                if let Some(why) = prefer_tcp_reason {
+                    prefer_tcp_until = Some(std::time::Instant::now() + tcp_hold);
+                    tcp_hold = (tcp_hold * 2).min(Duration::from_secs(3600));
+                    ever_connected = true;
+                    attempt = 0;
+                    shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": format!("{why}，正在改用 TCP") }));
+                } else {
+                    if cfg.transport.trim().eq_ignore_ascii_case("udp") {
+                        prefer_tcp_until = None;
+                    }
+                    ever_connected = true;
+                    attempt = 0;
+                    shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": "切换传输方式" }));
+                }
             }
             LoopOutcome::Dropped { err, learned_fp, last_addr } => {
                 if let Some(fp) = learned_fp {
@@ -204,6 +229,9 @@ pub async fn run(
                                 return;
                             }
                             Some(NetCmd::SetTransport(t)) => {
+                                if t.trim().eq_ignore_ascii_case("udp") {
+                                    prefer_tcp_until = None;
+                                }
                                 cfg.transport = t;
                                 attempt = 0;
                             }
@@ -227,6 +255,7 @@ async fn run_once(
     shared: &Arc<Shared>,
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
     is_reconnect: bool,
+    prefer_tcp: bool,
 ) -> LoopOutcome {
     let mut candidates: Vec<String> = Vec::new();
     if !cfg.address.is_empty() {
@@ -266,7 +295,7 @@ async fn run_once(
         relays: cfg.relays.clone(),
         route_mode: RouteMode::parse(&cfg.route_mode),
         preferred_relay: (!cfg.preferred_relay.trim().is_empty()).then(|| cfg.preferred_relay.clone()),
-        transport: TransportPref::from_setting(&cfg.transport, false),
+        transport: TransportPref::from_setting(&cfg.transport, prefer_tcp),
     };
     let opened = match connect_smart(plan, identity).await {
         Ok(o) => o,
@@ -285,6 +314,7 @@ async fn run_once(
     } else {
         primary_label
     };
+    let direct_last_addr = opened.direct_addr.map(|da| da.to_string());
     if let Some(da) = opened.direct_addr {
         cfg.last_direct_addr = da.to_string();
     }
@@ -454,7 +484,7 @@ async fn run_once(
     )
     .await
     {
-        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
     }
 
     // Announce initial shared folders if configured.
@@ -473,11 +503,11 @@ async fn run_once(
     let mut input_tx = match conn.open_uni().await {
         Ok(s) => s,
         Err(e) => {
-            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
         }
     };
     if let Err(e) = write_varint(&mut input_tx, stream_type::INPUT).await {
-        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+        return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
     }
 
     let file_link = Arc::new(files::FileLink::new(conn.clone()));
@@ -693,6 +723,11 @@ async fn run_once(
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut bad_loss_since: Option<std::time::Instant> = None;
+    let is_auto_transport = {
+        let t = cfg.transport.trim().to_ascii_lowercase();
+        t.is_empty() || t == "auto"
+    };
 
     loop {
         tokio::select! {
@@ -701,13 +736,35 @@ async fn run_once(
             }
             msg = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
                 match msg {
-                    Ok(Some(m)) => handle_control_msg(m, shared, cfg, &file_link, identity, server_fp, conn.remote_address(), path_kind.is_direct(), &downloads_dir),
+                    Ok(Some(m)) => {
+                        if is_auto_transport && !path_kind.via_tcp() {
+                            if let Some(Msg::ServerStats(ref s)) = m.msg {
+                                if s.slot == 0 {
+                                    if s.path_loss_pct >= BAD_LOSS_PCT {
+                                        let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
+                                        if since.elapsed() >= BAD_FOR {
+                                            let loss_pct = s.path_loss_pct;
+                                            conn.close(0u32.into(), b"udp_loss_switch_tcp");
+                                            return LoopOutcome::SwitchTransport {
+                                                learned_fp: Some(fp_hex),
+                                                last_addr: direct_last_addr,
+                                                prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
+                                            };
+                                        }
+                                    } else {
+                                        bad_loss_since = None;
+                                    }
+                                }
+                            }
+                        }
+                        handle_control_msg(m, shared, cfg, &file_link, identity, server_fp, conn.remote_address(), path_kind.is_direct(), &downloads_dir);
+                    }
                     Ok(None) => return LoopOutcome::UserQuit,
                     Err(e) => {
                         return LoopOutcome::Dropped {
                             err: anyhow!("控制流断开：{e}"),
                             learned_fp: Some(fp_hex),
-                            last_addr: Some(target_str),
+                            last_addr: direct_last_addr,
                         };
                     }
                 }
@@ -729,7 +786,7 @@ async fn run_once(
                             };
                         }
                         if let Err(e) = write_msg(&mut ctl_tx, &m).await {
-                            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: Some(target_str) };
+                            return LoopOutcome::Dropped { err: e.into(), learned_fp: Some(fp_hex), last_addr: direct_last_addr };
                         }
                     }
                     NetCmd::SwitchDisplay { slot, display_id } => {
@@ -775,7 +832,8 @@ async fn run_once(
                             conn.close(0u32.into(), b"switch_transport");
                             return LoopOutcome::SwitchTransport {
                                 learned_fp: Some(fp_hex),
-                                last_addr: Some(target_str),
+                                last_addr: direct_last_addr,
+                                prefer_tcp_reason: None,
                             };
                         }
                     }
@@ -786,7 +844,8 @@ async fn run_once(
                             conn.close(0u32.into(), b"switch_route");
                             return LoopOutcome::SwitchTransport {
                                 learned_fp: Some(fp_hex),
-                                last_addr: Some(target_str),
+                                last_addr: direct_last_addr,
+                                prefer_tcp_reason: None,
                             };
                         }
                     }

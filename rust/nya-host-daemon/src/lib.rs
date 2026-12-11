@@ -345,6 +345,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                     server_name: cfg.display_name(),
                     platform: "macos".into(),
                     listen_port: local_addr.port(),
+                    transport: nya_transport::RelayTransport::parse(&cfg.relay_transport),
                 },
             );
             udp_mux = Some(mux);
@@ -1428,14 +1429,21 @@ async fn handle_quic_client(
                                                 })
                                             })
                                             .collect();
-                                        let setup_cmd = json!({
+                                        json!({
                                             "virtual_screens": vscreens,
                                             "physical_off": ds.physical_off,
                                             "block_local_input": ds.block_local_input,
                                             "restore_now": false,
-                                        });
-                                        let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
-                                    }
+                                        })
+                                    } else {
+                                        json!({
+                                            "virtual_screens": [],
+                                            "physical_off": false,
+                                            "block_local_input": false,
+                                            "restore_now": false,
+                                        })
+                                    };
+                                    let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
                                 }
                                 if let Some(info) = &mut st.agent_info {
                                     let codec_label = match chosen_codec {
@@ -2042,6 +2050,7 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                                 server_name: st.cfg.display_name(),
                                 platform: "macos".into(),
                                 listen_port: port,
+                                transport: nya_transport::RelayTransport::parse(&st.cfg.relay_transport),
                             });
                         }
                         if let Some(tx) = &st.agent_tx {
