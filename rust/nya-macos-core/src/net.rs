@@ -8,18 +8,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::anyhow;
 use nya_proto::frame::{datagram_type, stream_type};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
 use nya_proto::pb::{self, control_msg::Msg, Feature};
 use nya_proto::{
-    now_us, DEFAULT_PORT, MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR,
+    now_us, MAX_MESSAGE_LEN, MAX_VIDEO_FRAME_LEN, MIN_PROTO_MAJOR, PROTO_MAJOR,
     PROTO_MINOR,
 };
-use nya_transport::endpoint::{client_endpoint, connect, resolve};
+use nya_transport::connect::{connect_smart, ConnectPlan, TransportPref};
 use nya_transport::identity::{peer_fingerprint, Fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
-use nya_transport::{files, tcptunnel, videodgram};
+use nya_transport::{files, videodgram, PathKind, RouteMode};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -134,42 +134,6 @@ fn build_start_stream(cfg: &StartConfig, slot: u32, display_id: u32) -> pb::Star
     }
 }
 
-async fn connect_one(
-    addr: SocketAddr,
-    identity: &Identity,
-    pinned: Option<Fingerprint>,
-    transport_pref: &str,
-) -> Result<(nya_transport::quinn::Endpoint, nya_transport::quinn::Connection, &'static str)> {
-    if transport_pref == "tcp" {
-        let ep = tcptunnel::client_endpoint(addr).await?;
-        let conn = tokio::time::timeout(Duration::from_secs(6), connect(&ep, addr, identity, pinned))
-            .await
-            .map_err(|_| anyhow!("TCP 连接 {addr} 超时"))??;
-        return Ok((ep, conn, "tcp"));
-    }
-
-    let udp_res: Result<_> = async {
-        let ep = client_endpoint(addr)?;
-        let conn = tokio::time::timeout(Duration::from_secs(5), connect(&ep, addr, identity, pinned))
-            .await
-            .map_err(|_| anyhow!("UDP 连接 {addr} 超时"))??;
-        Ok((ep, conn, "udp"))
-    }
-    .await;
-
-    if udp_res.is_ok() || transport_pref == "udp" {
-        return udp_res;
-    }
-
-    // `auto`: fallback to QUIC over TCP if UDP failed.
-    tracing::info!("UDP to {addr} failed, falling back to QUIC-over-TCP");
-    let ep = tcptunnel::client_endpoint(addr).await?;
-    let conn = tokio::time::timeout(Duration::from_secs(6), connect(&ep, addr, identity, pinned))
-        .await
-        .map_err(|_| anyhow!("TCP 回退连接 {addr} 超时"))??;
-    Ok((ep, conn, "tcp"))
-}
-
 enum LoopOutcome {
     UserQuit,
     SwitchTransport { learned_fp: Option<String>, last_addr: Option<String> },
@@ -178,12 +142,17 @@ enum LoopOutcome {
 }
 
 pub async fn run(
-    _data_dir: PathBuf,
+    data_dir: PathBuf,
     identity: Identity,
     mut cfg: StartConfig,
     shared: Arc<Shared>,
     mut cmds: mpsc::UnboundedReceiver<NetCmd>,
 ) {
+    if cfg.relays.is_empty() {
+        if let Ok(stored) = crate::config::ClientConfig::load(&data_dir) {
+            cfg.relays = stored.relays;
+        }
+    }
     let mut ever_connected = false;
     let mut attempt: u32 = 0;
 
@@ -248,18 +217,27 @@ async fn run_once(
     is_reconnect: bool,
 ) -> LoopOutcome {
     let mut candidates: Vec<String> = Vec::new();
-    if !cfg.addresses.is_empty() {
-        candidates.extend(cfg.addresses.iter().cloned());
+    if !cfg.address.is_empty() {
+        candidates.push(cfg.address.clone());
     }
-    if !cfg.address.is_empty() && !candidates.contains(&cfg.address) {
-        candidates.insert(0, cfg.address.clone());
+    for a in &cfg.addresses {
+        if !a.is_empty() && !candidates.contains(a) {
+            candidates.push(a.clone());
+        }
     }
-    if candidates.is_empty() {
-        return LoopOutcome::Fatal(anyhow!("未指定被控端地址"));
+    if !cfg.last_direct_addr.is_empty() && !candidates.contains(&cfg.last_direct_addr) {
+        candidates.push(cfg.last_direct_addr.clone());
+    }
+    if candidates.is_empty() && cfg.fingerprint.is_empty() {
+        return LoopOutcome::Fatal(anyhow!("未指定被控端地址或设备 ID"));
     }
 
+    let primary_label = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("fp:{}", &cfg.fingerprint));
     if !is_reconnect {
-        shared.emit(json!({ "type": "connecting", "address": candidates[0] }));
+        shared.emit(json!({ "type": "connecting", "address": primary_label }));
     }
     let pinned = if cfg.fingerprint.is_empty() {
         None
@@ -270,31 +248,38 @@ async fn run_once(
         }
     };
 
-    let mut last_err = anyhow!("无法连接到被控端");
-    let mut connected_pair = None;
-    for target_str in &candidates {
-        let addr = match resolve(target_str, DEFAULT_PORT) {
-            Ok(a) => a,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        match connect_one(addr, identity, pinned, &cfg.transport).await {
-            Ok((ep, c, via)) => {
-                connected_pair = Some((target_str.clone(), ep, c, via));
-                break;
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    let Some((target_str, _endpoint, conn, via)) = connected_pair else {
-        return if is_reconnect {
-            LoopOutcome::Dropped { err: last_err, learned_fp: None, last_addr: None }
-        } else {
-            LoopOutcome::Fatal(last_err)
-        };
+    let plan = ConnectPlan {
+        direct_targets: candidates,
+        pinned,
+        relays: cfg.relays.clone(),
+        route_mode: RouteMode::parse(&cfg.route_mode),
+        transport: TransportPref::from_setting(&cfg.transport, false),
     };
+    let opened = match connect_smart(plan, identity).await {
+        Ok(o) => o,
+        Err(e) => {
+            return if is_reconnect {
+                LoopOutcome::Dropped { err: e, learned_fp: None, last_addr: None }
+            } else {
+                LoopOutcome::Fatal(e)
+            };
+        }
+    };
+    let target_str = if !cfg.address.is_empty() {
+        cfg.address.clone()
+    } else if let Some(da) = opened.direct_addr {
+        da.to_string()
+    } else {
+        primary_label
+    };
+    if let Some(da) = opened.direct_addr {
+        cfg.last_direct_addr = da.to_string();
+    }
+    let _endpoint = opened.endpoint;
+    let _keepalive = opened.keepalive;
+    let conn = opened.conn;
+    let path_kind: PathKind = opened.path;
+    let via = if path_kind.via_tcp() { "tcp" } else { "udp" };
 
     let Some(server_fp) = peer_fingerprint(&conn) else {
         return LoopOutcome::Fatal(anyhow!("被控端未提供证书指纹"));
@@ -408,7 +393,9 @@ async fn run_once(
         "server_version": welcome.server_version,
         "fingerprint": fp_hex,
         "address": target_str,
+        "direct_addr": opened.direct_addr.map(|a| a.to_string()).unwrap_or_default(),
         "transport": via,
+        "path_label": path_kind.label(),
     }));
 
     // Advertise ClientCaps.
@@ -698,7 +685,7 @@ async fn run_once(
             }
             msg = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
                 match msg {
-                    Ok(Some(m)) => handle_control_msg(m, shared, cfg, &file_link, identity, server_fp, conn.remote_address(), &downloads_dir),
+                    Ok(Some(m)) => handle_control_msg(m, shared, cfg, &file_link, identity, server_fp, conn.remote_address(), path_kind.is_direct(), &downloads_dir),
                     Ok(None) => return LoopOutcome::UserQuit,
                     Err(e) => {
                         return LoopOutcome::Dropped {
@@ -936,6 +923,7 @@ fn handle_control_msg(
     identity: &Identity,
     server_fp: Fingerprint,
     remote_addr: SocketAddr,
+    allow_tcp_filechan: bool,
     downloads_dir: &PathBuf,
 ) {
     let Some(m) = msg.msg else { return };
@@ -1096,7 +1084,7 @@ fn handle_control_msg(
             }
         }
         Msg::FileChannel(fc) => {
-            if fc.token.len() == 32 {
+            if allow_tcp_filechan && fc.token.len() == 32 {
                 let id = identity.clone();
                 let fl = file_link.clone();
                 let sh = shared.clone();

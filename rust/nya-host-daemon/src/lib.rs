@@ -27,10 +27,10 @@ use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_var
 use nya_proto::negotiate::{negotiate, LocalVersion};
 use nya_proto::pb::{self, control_msg::Msg, cursor_msg, input_msg::Ev};
 use nya_proto::{now_us, MAX_MESSAGE_LEN, PROTO_MAJOR, PROTO_MINOR};
-use nya_transport::endpoint::server_endpoint;
 use nya_transport::identity::{peer_fingerprint, Identity};
 use nya_transport::pairing::{self, PairingKey, Transcript};
-use nya_transport::{clipfiles, filechan, files, tcptunnel, videodgram};
+use nya_transport::relay_host::{HostRelayAgent, HostRelaySettings};
+use nya_transport::{clipfiles, filechan, files, tcptunnel, videodgram, MuxUdpSocket, PathKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -107,6 +107,7 @@ struct DaemonState {
     displays: Vec<pb::DisplayInfo>,
     file_expected: Arc<filechan::Expected>,
     transfer_hub: Arc<transfer::TransferHub>,
+    relay_agent: Option<HostRelayAgent>,
 }
 
 impl DaemonState {
@@ -244,6 +245,11 @@ impl DaemonState {
             .take(30)
             .map(|e| json!({ "unix": e.unix, "kind": e.kind, "text": e.text }))
             .collect();
+        let relay_status = self
+            .relay_agent
+            .as_ref()
+            .map(|a| a.statuses())
+            .unwrap_or_default();
         json!({
             "server_version": env!("CARGO_PKG_VERSION"),
             "server_name": self.cfg.display_name(),
@@ -253,6 +259,7 @@ impl DaemonState {
             "session": session,
             "viewers": viewers,
             "recent": recent,
+            "relay_status": relay_status,
         })
     }
 }
@@ -319,10 +326,28 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     let mut listen_error = String::new();
     let mut local_addr = bind_addr;
 
-    let udp_endpoint = match server_endpoint(bind_addr, &identity) {
-        Ok(ep) => {
+    let mut udp_mux: Option<Arc<MuxUdpSocket>> = None;
+    let mut relay_agent: Option<HostRelayAgent> = None;
+    let udp_endpoint = match MuxUdpSocket::bind(bind_addr).and_then(|m| {
+        let ep = m.server_endpoint(&identity)?;
+        Ok((m, ep))
+    }) {
+        Ok((mux, ep)) => {
             local_addr = ep.local_addr()?;
             listen_str = local_addr.to_string();
+            let agent = HostRelayAgent::spawn(
+                mux.clone(),
+                identity.clone(),
+                HostRelaySettings {
+                    relays: cfg.relays.clone(),
+                    discovery_key: cfg.discovery_key.clone(),
+                    server_name: cfg.display_name(),
+                    platform: "macos".into(),
+                    listen_port: local_addr.port(),
+                },
+            );
+            udp_mux = Some(mux);
+            relay_agent = Some(agent);
             Some(ep)
         }
         Err(e) => {
@@ -396,6 +421,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         }],
         file_expected,
         transfer_hub,
+        relay_agent: relay_agent.clone(),
     };
     if !listen_str.is_empty() {
         init_state.push_event("service", format!("服务已启动，监听 UDP/TCP {listen_str}"));
@@ -488,13 +514,23 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = sh.changed() => break,
+                    _ = sh.changed() => {
+                        if let Some(a) = &relay_agent {
+                            a.stop();
+                        }
+                        break;
+                    }
                     incoming = udp_ep.accept() => {
                         let Some(inc) = incoming else { break };
                         let st = st.clone();
+                        let mux_c = udp_mux.clone();
                         tokio::spawn(async move {
                             if let Ok(conn) = inc.await {
-                                let _ = handle_quic_client(st, conn).await;
+                                let path = mux_c
+                                    .as_ref()
+                                    .map(|m| m.path_of(conn.remote_address()))
+                                    .unwrap_or(PathKind::DirectUdp);
+                                let _ = handle_quic_client(st, conn, path).await;
                             }
                         });
                     }
@@ -513,7 +549,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         let st = st.clone();
                         tokio::spawn(async move {
                             if let Ok(conn) = inc.await {
-                                let _ = handle_quic_client(st, conn).await;
+                                let _ = handle_quic_client(st, conn, PathKind::DirectTcp).await;
                             }
                         });
                     }
@@ -861,6 +897,7 @@ impl ActiveSlotTask {
 async fn handle_quic_client(
     state: Arc<Mutex<DaemonState>>,
     conn: nya_transport::quinn::Connection,
+    path_kind: PathKind,
 ) -> Result<()> {
     let remote_addr = conn.remote_address().to_string();
     let Some(client_fp) = peer_fingerprint(&conn) else {
@@ -1049,7 +1086,7 @@ async fn handle_quic_client(
         let crx = st.cursor_tx.subscribe();
         let shapes: Vec<pb::CursorShape> = st.cursor_shapes.values().cloned().collect();
         let cstate = st.last_cursor_state;
-        let fexp = tcp_files_cap.then(|| st.file_expected.expect(client_fp));
+        let fexp = (tcp_files_cap && path_kind.is_direct()).then(|| st.file_expected.expect(client_fp));
         let thub = st.transfer_hub.clone();
         st.broadcast_roles();
         (id, displays, gpus, vrx, arx, crx, shapes, cstate, fexp, thub)
@@ -1348,6 +1385,7 @@ async fn handle_quic_client(
                         } else {
                             auto_kbps
                         };
+                        let max_kbps = path_kind.clamp_video_kbps(max_kbps);
 
                         let use_datagram = video_dgram_cap
                             && match pb::VideoTransport::try_from(cfg_req.video_transport)
@@ -1991,6 +2029,20 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                         let port_changed = new_cfg.port != st.cfg.port || new_cfg.bind != st.cfg.bind;
                         st.cfg = new_cfg;
                         let _ = st.cfg.save(&st.data_dir);
+                        if let Some(agent) = &st.relay_agent {
+                            let port = st
+                                .listen
+                                .parse::<SocketAddr>()
+                                .map(|a| a.port())
+                                .unwrap_or(st.cfg.port);
+                            agent.update(HostRelaySettings {
+                                relays: st.cfg.relays.clone(),
+                                discovery_key: st.cfg.discovery_key.clone(),
+                                server_name: st.cfg.display_name(),
+                                platform: "macos".into(),
+                                listen_port: port,
+                            });
+                        }
                         if let Some(tx) = &st.agent_tx {
                             let cfg_payload = json!({
                                 "swap_cmd_ctrl": st.cfg.swap_cmd_ctrl,
@@ -2013,6 +2065,34 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                 }
             }
             json!({ "ok": false, "error": "缺少 config 参数" })
+        }
+        "sync_client_relays" => {
+            if st.cfg.sync_client_relays {
+                if let Some(r_val) = req.get("relays") {
+                    if let Ok(relays) = serde_json::from_value::<Vec<nya_transport::RelayNodeConfig>>(r_val.clone()) {
+                        st.cfg.relays = relays;
+                    }
+                }
+                if let Some(dk) = req.get("discovery_key").and_then(Value::as_str) {
+                    st.cfg.discovery_key = dk.trim().to_owned();
+                }
+                let _ = st.cfg.save(&st.data_dir);
+                if let Some(agent) = &st.relay_agent {
+                    let port = st
+                        .listen
+                        .parse::<SocketAddr>()
+                        .map(|a| a.port())
+                        .unwrap_or(st.cfg.port);
+                    agent.update(HostRelaySettings {
+                        relays: st.cfg.relays.clone(),
+                        discovery_key: st.cfg.discovery_key.clone(),
+                        server_name: st.cfg.display_name(),
+                        platform: "macos".into(),
+                        listen_port: port,
+                    });
+                }
+            }
+            json!({ "ok": true, "data": "synced" })
         }
         _ => json!({ "ok": false, "error": format!("未知命令: {cmd}") }),
     }

@@ -44,6 +44,7 @@ pub struct Defaults {
     pub print_mode: String,
     pub hdr: bool,
     pub transport: String,
+    pub route_mode: String,
     /// macOS-specific: swap Command and Control keys for this host.
     pub swap_cmd_ctrl: bool,
 }
@@ -79,6 +80,7 @@ impl Default for Defaults {
             print_mode: "print".into(),
             hdr: true,
             transport: "auto".into(),
+            route_mode: "auto".into(),
             swap_cmd_ctrl: false,
         }
     }
@@ -90,6 +92,8 @@ pub struct HostEntry {
     pub name: String,
     pub address: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_direct_addr: String,
     pub last_connected: u64,
     pub server_name: String,
     pub custom_name: bool,
@@ -104,6 +108,8 @@ pub struct ClientConfig {
     pub check_updates: bool,
     pub close_to_tray: bool,
     pub autostart: bool,
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
+    pub discovery_key: String,
     pub defaults: Defaults,
     pub hosts: Vec<HostEntry>,
 }
@@ -115,6 +121,8 @@ impl Default for ClientConfig {
             check_updates: true,
             close_to_tray: true,
             autostart: false,
+            relays: Vec::new(),
+            discovery_key: String::new(),
             defaults: Defaults::default(),
             hosts: Vec::new(),
         }
@@ -153,34 +161,104 @@ impl ClientConfig {
         computer_name()
     }
 
+    pub fn find_host_index(&self, address_or_fp: &str) -> Option<usize> {
+        let key = address_or_fp.trim();
+        if let Some(i) = self.hosts.iter().position(|h| h.address == key) {
+            return Some(i);
+        }
+        let fp_rest = key.strip_prefix("fp:").unwrap_or(key).trim();
+        if !fp_rest.is_empty() {
+            if let Some(fp) = nya_transport::Fingerprint::from_hex(fp_rest) {
+                let hex = fp.to_hex();
+                let short_key = nya_transport::connect::format_fp_address(&fp);
+                if let Some(i) = self
+                    .hosts
+                    .iter()
+                    .position(|h| h.fingerprint.eq_ignore_ascii_case(&hex) || h.address.eq_ignore_ascii_case(&short_key))
+                {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
     pub fn upsert_host(&mut self, address: &str, name: Option<&str>, fingerprint: Option<&str>) {
+        self.upsert_host_with_direct(address, name, fingerprint, None);
+    }
+
+    pub fn upsert_host_with_direct(
+        &mut self,
+        address: &str,
+        name: Option<&str>,
+        fingerprint: Option<&str>,
+        direct_addr: Option<&str>,
+    ) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some(h) = self.hosts.iter_mut().find(|h| h.address == address) {
-            if let Some(fp) = fingerprint {
-                h.fingerprint = fp.to_owned();
+        let parsed_fp = fingerprint
+            .and_then(nya_transport::Fingerprint::from_hex)
+            .or_else(|| {
+                address
+                    .trim()
+                    .strip_prefix("fp:")
+                    .and_then(nya_transport::Fingerprint::from_hex)
+            });
+        let fp_hex = parsed_fp
+            .map(|f| f.to_hex())
+            .or_else(|| fingerprint.filter(|s| !s.is_empty()).map(ToOwned::to_owned));
+
+        // Match by non-empty certificate fingerprint FIRST so one computer never splits into 2 cards!
+        let existing_idx = fp_hex
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .and_then(|f| self.hosts.iter().position(|h| h.fingerprint.eq_ignore_ascii_case(f)))
+            .or_else(|| self.find_host_index(address));
+
+        let normalized_addr = if nya_transport::connect::is_fp_address(address) {
+            match parsed_fp {
+                Some(fp) => nya_transport::connect::format_fp_address(&fp),
+                None => address.trim().to_owned(),
             }
-            if let Some(n) = name {
-                if !n.is_empty() {
-                    h.server_name = n.to_owned();
-                    if !h.custom_name {
-                        h.name = n.to_owned();
-                    }
+        } else {
+            address.trim().to_owned()
+        };
+
+        if let Some(idx) = existing_idx {
+            let h = &mut self.hosts[idx];
+            if let Some(fp) = fp_hex {
+                h.fingerprint = fp;
+            }
+            if !nya_transport::connect::is_fp_address(&normalized_addr)
+                && nya_transport::connect::is_fp_address(&h.address)
+            {
+                h.address = normalized_addr;
+            }
+            if let Some(da) = direct_addr.filter(|s| !s.is_empty()) {
+                h.last_direct_addr = da.to_owned();
+            }
+            if let Some(n) = name.filter(|s| !s.is_empty()) {
+                h.server_name = n.to_owned();
+                if !h.custom_name {
+                    h.name = n.to_owned();
                 }
             }
-            h.last_connected = now;
+            if fingerprint.is_some() {
+                h.last_connected = now;
+            }
         } else {
             let display = name
                 .filter(|s| !s.is_empty())
-                .unwrap_or(address)
+                .unwrap_or(&normalized_addr)
                 .to_owned();
             self.hosts.push(HostEntry {
-                name: display.clone(),
-                address: address.to_owned(),
-                fingerprint: fingerprint.unwrap_or_default().to_owned(),
-                last_connected: now,
+                name: display,
+                address: normalized_addr,
+                fingerprint: fp_hex.unwrap_or_default(),
+                last_direct_addr: direct_addr.unwrap_or_default().to_owned(),
+                last_connected: if fingerprint.is_some() { now } else { 0 },
                 server_name: name.unwrap_or_default().to_owned(),
                 custom_name: false,
                 settings: None,

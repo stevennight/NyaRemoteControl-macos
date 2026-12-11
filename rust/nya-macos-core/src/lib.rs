@@ -102,12 +102,14 @@ pub extern "C" fn nya_parse_invite(text: *const c_char) -> *mut c_char {
     let Some(inv) = nya_transport::invite::Invite::parse(&text) else {
         return std::ptr::null_mut();
     };
+    let relays = nya_transport::invite::Invite::parse_relays(&text);
     let out = json!({
         "name": inv.name,
         "addresses": inv.addresses,
         "fingerprint": inv.fingerprint.map(|f| f.to_hex()).unwrap_or_default(),
+        "relays": relays,
         "code": inv.code,
-        "link": inv.to_link(),
+        "link": inv.to_link_with_relays(&relays),
     });
     into_c_string(out.to_string())
 }

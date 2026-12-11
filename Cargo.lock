@@ -559,7 +559,7 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "nya-host-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "nya-host-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "nya-macos-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -620,8 +620,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nya-relay-proto"
+version = "0.1.0"
+dependencies = [
+ "hmac",
+ "rand 0.8.8",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nya-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -638,13 +651,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hmac",
+ "libc",
  "nya-proto",
+ "nya-relay-proto",
  "prost",
  "quinn",
  "rand 0.8.8",
  "rcgen",
  "reed-solomon-simd",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "socket2 0.5.10",
  "thiserror 2.0.21",

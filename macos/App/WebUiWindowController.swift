@@ -276,6 +276,15 @@ final class WebUiWindowController: NSWindowController, NSWindowDelegate, WKScrip
             try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
             NSWorkspace.shared.open(logs)
             reply(id: id, ok: true, data: NSNull())
+        case "set_relays", "refresh_discovery", "state":
+            let argsDict = (args as? [String: Any]) ?? [:]
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                self.forwardToAppClient(id: id, cmd: cmd, args: args)
+                if cmd == "set_relays" {
+                    self.onHostCommand?("sync_client_relays", argsDict) { _ in }
+                }
+            }
         default:
             forwardToAppClient(id: id, cmd: cmd, args: args)
         }

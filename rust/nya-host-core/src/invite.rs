@@ -112,7 +112,13 @@ pub fn build_invite_json(cfg: &HostConfig, fp: Option<Fingerprint>, code: &str) 
         fingerprint: fp,
         code: code.to_owned(),
     };
-    let link = inv.to_link();
+    let relay_servers: Vec<String> = cfg
+        .relays
+        .iter()
+        .filter(|r| r.is_usable())
+        .map(|r| r.normalized_server())
+        .collect();
+    let link = inv.to_link_with_relays(&relay_servers);
     let qr = qr_svg(&link);
     json!({
         "link": link,

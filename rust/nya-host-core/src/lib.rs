@@ -65,6 +65,9 @@ pub struct HostConfig {
     pub check_updates: bool,
     pub public_address: String,
     pub swap_cmd_ctrl: bool,
+    pub sync_client_relays: bool,
+    pub relays: Vec<nya_transport::RelayNodeConfig>,
+    pub discovery_key: String,
 }
 
 impl Default for HostConfig {
@@ -82,6 +85,9 @@ impl Default for HostConfig {
             check_updates: true,
             public_address: String::new(),
             swap_cmd_ctrl: false,
+            sync_client_relays: true,
+            relays: Vec::new(),
+            discovery_key: String::new(),
         }
     }
 }

@@ -266,6 +266,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var wantHdrSetting = true
         var settingsDict: [String: Any] = [:]
         var clientName = Host.current().localizedName ?? "Mac"
+        var lastDirectAddr = ""
+        var relaysVal: [[String: Any]] = []
         if let d = effRaw.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
            let data = root["data"] as? [String: Any] {
@@ -273,6 +275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 fingerprint = data["fingerprint"] as? String ?? ""
             }
             clientName = data["client_name"] as? String ?? clientName
+            lastDirectAddr = data["last_direct_addr"] as? String ?? ""
+            relaysVal = data["relays"] as? [[String: Any]] ?? []
             if let settings = data["settings"] as? [String: Any] {
                 settingsDict = settings
                 swapCmdCtrl = settings["swap_cmd_ctrl"] as? Bool ?? false
@@ -329,6 +333,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "vd_width": settingsDict["vd_width"] as? Int ?? 1920,
             "vd_height": settingsDict["vd_height"] as? Int ?? 1080,
             "transport": settingsDict["transport"] as? String ?? "auto",
+            "route_mode": settingsDict["route_mode"] as? String ?? "auto",
+            "last_direct_addr": lastDirectAddr,
+            "relays": relaysVal,
             "video_transport": settingsDict["video_transport"] as? String ?? "auto",
             "shared_folders": settingsDict["shared_folders"] as? [[String: Any]] ?? [],
             "hdr": enableHdr,
@@ -613,10 +620,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let serverName = ev["server_name"] as? String ?? actualAddr
             let fp = ev["fingerprint"] as? String ?? ""
             let via = ev["transport"] as? String ?? "udp"
+            let pathLabel = ev["path_label"] as? String ?? via.uppercased()
+            let directAddr = ev["direct_addr"] as? String ?? ""
             self.currentSessionAddress = actualAddr
-            self.currentActiveTransport = via
+            self.currentActiveTransport = pathLabel
             self.currentSessionTitle = serverName
-            let reqObj: [String: Any] = ["address": actualAddr, "server_name": serverName, "fingerprint": fp]
+            let reqObj: [String: Any] = [
+                "address": actualAddr,
+                "server_name": serverName,
+                "fingerprint": fp,
+                "direct_addr": directAddr,
+            ]
             if let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
                let reqJson = String(data: reqData, encoding: .utf8) {
                 let rawState = appClient.call(cmd: "record_connected", argsJson: reqJson)
