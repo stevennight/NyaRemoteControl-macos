@@ -72,6 +72,21 @@ impl AppController {
         *self.discovery.lock().unwrap() = (has_key, rep);
     }
 
+    fn local_host_fingerprint(&self) -> Option<String> {
+        let candidates = [
+            PathBuf::from("/Library/Application Support/NyaRemoteControl/identity.cert.der"),
+            self.data_dir.join("host/identity.cert.der"),
+        ];
+        for p in candidates {
+            if let Ok(der) = std::fs::read(&p) {
+                if !der.is_empty() {
+                    return Some(Fingerprint::of_der(&der).to_hex());
+                }
+            }
+        }
+        None
+    }
+
     fn state_from_cfg(&self, cfg: &ClientConfig) -> Value {
         let (has_presence, rep) = self.discovery.lock().unwrap().clone();
         let online_set: HashSet<String> = rep
@@ -110,10 +125,14 @@ impl AppController {
             })
             .collect();
 
+        let self_fp = self.local_host_fingerprint();
         let unpaired_discovered: Vec<DiscoveredHost> = rep
             .discovered
             .into_iter()
-            .filter(|d| !saved_fps.contains(&d.fingerprint.to_ascii_lowercase()))
+            .filter(|d| {
+                let fp = d.fingerprint.to_ascii_lowercase();
+                !saved_fps.contains(&fp) && self_fp.as_deref() != Some(fp.as_str())
+            })
             .collect();
 
         json!({
