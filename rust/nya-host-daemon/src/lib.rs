@@ -253,6 +253,7 @@ impl DaemonState {
         json!({
             "server_version": env!("CARGO_PKG_VERSION"),
             "server_name": self.cfg.display_name(),
+            "fingerprint": self.fingerprint,
             "listen": self.listen,
             "listen_error": self.listen_error,
             "host": host,

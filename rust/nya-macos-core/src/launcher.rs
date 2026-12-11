@@ -73,6 +73,16 @@ impl AppController {
     }
 
     fn local_host_fingerprint(&self) -> Option<String> {
+        // 1. Query the running local `nya-host-daemon` over its Unix control socket
+        //    (works even when `/Library/Application Support/NyaRemoteControl` is 0700 root).
+        for sock_path in ["/var/run/nyaremote-control.sock", "/tmp/nyaremote-control.sock"] {
+            for cmd in ["status_public", "status"] {
+                if let Some(fp) = query_daemon_fingerprint(sock_path, cmd) {
+                    return Some(fp);
+                }
+            }
+        }
+        // 2. Fallback: direct file read (standalone / readable data dir).
         let candidates = [
             PathBuf::from("/Library/Application Support/NyaRemoteControl/identity.cert.der"),
             self.data_dir.join("host/identity.cert.der"),
@@ -413,5 +423,34 @@ impl AppController {
             }
             _ => Err(format!("未实现的命令：{cmd}")),
         }
+    }
+}
+
+fn query_daemon_fingerprint(sock_path: &str, cmd: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let req = format!("{{\"cmd\":\"{cmd}\"}}\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).ok()?;
+    let v: Value = serde_json::from_str(&line).ok()?;
+    if !v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let fp = v
+        .get("data")
+        .and_then(|d| d.get("fingerprint"))
+        .and_then(Value::as_str)?
+        .trim();
+    if fp.len() == 64 {
+        Some(fp.to_ascii_lowercase())
+    } else {
+        None
     }
 }
