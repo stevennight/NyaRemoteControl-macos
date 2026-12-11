@@ -26,6 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentBitratePolicy: String = "auto"
     private var currentTransportPref: String = "auto"
     private var currentActiveTransport: String = "udp"
+    private var currentRouteMode: String = "auto"
+    private var currentPreferredRelay: String = ""
+    private var currentAvailableRelays: [String] = []
+    private var currentActivePathLabel: String = "UDP 直连"
+    private var currentActivePathShort: String = "UDP 直连"
+    private var currentActiveRelayServer: String = ""
     private var currentSoundMuted: Bool = false
     private var currentVdCount: UInt32 = 0
     private var currentPhysicalOff: Bool = false
@@ -293,6 +299,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.currentBitratePolicy = settingsDict["bitrate_policy"] as? String ?? "auto"
         self.currentTransportPref = settingsDict["transport"] as? String ?? "auto"
         self.currentActiveTransport = "udp"
+        self.currentRouteMode = settingsDict["route_mode"] as? String ?? "auto"
+        self.currentPreferredRelay = settingsDict["preferred_relay"] as? String ?? ""
+        self.currentAvailableRelays = relaysVal.compactMap { item -> String? in
+            let enabled = item["enabled"] as? Bool ?? true
+            let srv = (item["server"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tok = (item["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (enabled && !srv.isEmpty && !tok.isEmpty) ? srv : nil
+        }
+        self.currentActivePathLabel = "UDP 直连"
+        self.currentActivePathShort = "UDP 直连"
+        self.currentActiveRelayServer = ""
         self.currentSoundMuted = !(settingsDict["audio"] as? Bool ?? true)
         self.currentVdCount = UInt32(settingsDict["vd_count"] as? Int ?? 0)
         self.currentPhysicalOff = settingsDict["physical_off"] as? Bool ?? false
@@ -334,6 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "vd_height": settingsDict["vd_height"] as? Int ?? 1080,
             "transport": settingsDict["transport"] as? String ?? "auto",
             "route_mode": settingsDict["route_mode"] as? String ?? "auto",
+            "preferred_relay": settingsDict["preferred_relay"] as? String ?? "",
             "last_direct_addr": lastDirectAddr,
             "relays": relaysVal,
             "video_transport": settingsDict["video_transport"] as? String ?? "auto",
@@ -390,6 +408,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             initialMode: currentMode,
             initialBitratePolicy: currentBitratePolicy,
             initialTransport: currentTransportPref,
+            initialRouteMode: currentRouteMode,
+            initialPreferredRelay: currentPreferredRelay,
+            availableRelays: currentAvailableRelays,
             initialSoundMuted: currentSoundMuted,
             initialVdCount: currentVdCount,
             initialPhysicalOff: currentPhysicalOff,
@@ -402,7 +423,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         win.sharedFolders = currentSharedFolders
         win.folderMountNote = currentFolderMountNote
-        win.updateTransport(currentActiveTransport)
+        win.updateTransport(
+            currentActiveTransport,
+            pathLabel: currentActivePathLabel,
+            pathShort: currentActivePathShort,
+            relayServer: currentActiveRelayServer
+        )
         win.onDisconnect = { [weak self] in self?.stopSession() }
         win.onSoundMuteToggle = { [weak self] muted in
             guard let self else { return }
@@ -499,6 +525,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for (_, w) in self.displayWindows { w.transportPref = pref }
             self.persistCurrentHostSettings(["transport": pref])
             session.setTransport(pref)
+        }
+        win.onRouteChanged = { [weak self, weak session] mode, relay in
+            guard let self, let session else { return }
+            self.currentRouteMode = mode
+            self.currentPreferredRelay = relay
+            for (_, w) in self.displayWindows {
+                w.routeModePref = mode
+                w.preferredRelay = relay
+            }
+            self.persistCurrentHostSettings(["route_mode": mode, "preferred_relay": relay])
+            session.setRoute(mode: mode, preferredRelay: relay)
         }
         win.onTakeControl = { [weak session] kick in
             session?.takeControl(kick: kick)
@@ -621,9 +658,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let fp = ev["fingerprint"] as? String ?? ""
             let via = ev["transport"] as? String ?? "udp"
             let pathLabel = ev["path_label"] as? String ?? via.uppercased()
+            let pathShort = ev["path_short"] as? String ?? pathLabel
+            let relayServer = ev["relay_server"] as? String ?? ""
+            let p2pFallbackNotice = ev["p2p_fallback_notice"] as? String ?? ""
             let directAddr = ev["direct_addr"] as? String ?? ""
             self.currentSessionAddress = actualAddr
-            self.currentActiveTransport = pathLabel
+            self.currentActiveTransport = via
+            self.currentActivePathLabel = pathLabel
+            self.currentActivePathShort = pathShort
+            self.currentActiveRelayServer = relayServer
             self.currentSessionTitle = serverName
             let reqObj: [String: Any] = [
                 "address": actualAddr,
@@ -645,8 +688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openDisplayWindow(slot: 0, title: serverName, session: session, swapCmdCtrl: swapCmdCtrl)
             }
             for (_, w) in displayWindows {
-                w.updateTransport(via)
+                w.updateTransport(via, pathLabel: pathLabel, pathShort: pathShort, relayServer: relayServer)
                 w.updateReconnectBanner(attempt: 0, reason: "")
+                if !p2pFallbackNotice.isEmpty {
+                    w.showNotice(p2pFallbackNotice)
+                }
             }
         case "reconnecting":
             let attempt = ev["attempt"] as? Int ?? 1

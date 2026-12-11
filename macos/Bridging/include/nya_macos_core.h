@@ -152,6 +152,7 @@ void nya_session_set_display_setup(
 );
 void nya_session_set_bitrate_policy(NyaSessionHandle *session, const char *policy);
 void nya_session_set_transport(NyaSessionHandle *session, const char *transport);
+void nya_session_set_route(NyaSessionHandle *session, const char *route_mode, const char *preferred_relay);
 void nya_session_send_client_stats(
     NyaSessionHandle *session,
     float decode_ms_p50,

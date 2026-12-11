@@ -103,6 +103,13 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var bitratePolicy: String = "auto"
     var transportPref: String = "auto"
     var activeTransport: String = "udp"
+    var routeModePref: String = "auto"
+    var preferredRelay: String = ""
+    var activePathLabel: String = "UDP 直连"
+    var activePathShort: String = "UDP 直连"
+    var activeRelayServer: String = ""
+    var availableRelays: [String] = []
+    private var noticeHideTimer: Timer?
     var swapCmdCtrl: Bool = false
     var invertScroll: Bool = false
     var localImeEnabled: Bool = false
@@ -127,6 +134,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     var onOpenNewWindow: ((UInt32) -> Void)?
     var onCreateVirtualAndOpenWindow: (() -> Void)?
     var onTransportChanged: ((String) -> Void)?
+    var onRouteChanged: ((String, String) -> Void)?
     var onStatsVisibilityChanged: ((Bool) -> Void)?
     var onWindowBackingSizeChanged: ((UInt32, UInt32) -> Void)?
     var onTakeControl: ((Bool) -> Void)?
@@ -141,6 +149,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         initialMode: String = "office",
         initialBitratePolicy: String = "auto",
         initialTransport: String = "auto",
+        initialRouteMode: String = "auto",
+        initialPreferredRelay: String = "",
+        availableRelays: [String] = [],
         initialSoundMuted: Bool = false,
         initialVdCount: UInt32 = 0,
         initialPhysicalOff: Bool = false,
@@ -153,6 +164,9 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         self.isGameMode = (initialMode == "game")
         self.bitratePolicy = initialBitratePolicy
         self.transportPref = initialTransport
+        self.routeModePref = initialRouteMode
+        self.preferredRelay = initialPreferredRelay
+        self.availableRelays = availableRelays
         self.soundMuted = initialSoundMuted
         self.vdCount = initialVdCount
         self.physicalOff = initialPhysicalOff
@@ -667,10 +681,38 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         refreshButtonStates()
     }
 
-    func updateTransport(_ via: String) {
+    func updateTransport(_ via: String, pathLabel: String? = nil, pathShort: String? = nil, relayServer: String? = nil) {
         self.activeTransport = via
         self.stats.transport = via
+        if let pl = pathLabel, !pl.isEmpty {
+            self.activePathLabel = pl
+        } else {
+            self.activePathLabel = via.uppercased()
+        }
+        if let ps = pathShort, !ps.isEmpty {
+            self.activePathShort = ps
+        } else {
+            self.activePathShort = self.activePathLabel
+        }
+        if let rs = relayServer {
+            self.activeRelayServer = rs
+        }
         refreshBadges()
+    }
+
+    func showNotice(_ text: String, duration: TimeInterval = 6.0) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.noticeHideTimer?.invalidate()
+            self.reconnectBannerView.layer?.borderColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.25, alpha: 0.65).cgColor
+            self.reconnectLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.55, alpha: 1.0)
+            self.reconnectLabel.stringValue = "⚠ \(text)"
+            self.reconnectBannerView.isHidden = false
+            self.noticeHideTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+                self?.reconnectBannerView.isHidden = true
+            }
+        }
     }
 
     func updateStats(
@@ -725,8 +767,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     func updateReconnectBanner(attempt: Int, reason: String) {
         DispatchQueue.main.async {
             if attempt <= 0 {
-                self.reconnectBannerView.isHidden = true
+                if self.noticeHideTimer == nil || !(self.noticeHideTimer?.isValid ?? false) {
+                    self.reconnectBannerView.isHidden = true
+                }
             } else {
+                self.noticeHideTimer?.invalidate()
+                self.noticeHideTimer = nil
+                self.reconnectBannerView.layer?.borderColor = NSColor(calibratedRed: 0.45, green: 0.75, blue: 1.0, alpha: 0.5).cgColor
+                self.reconnectLabel.textColor = .white
                 let note = reason.isEmpty ? "" : "（\(reason)）"
                 self.reconnectLabel.stringValue = "正在重连（第 \(attempt) 次）\(note)…"
                 self.reconnectBannerView.isHidden = false
@@ -783,9 +831,14 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
     private func refreshBadges() {
         DispatchQueue.main.async {
             let rttStr = self.stats.rttMs > 0 ? String(format: "%.0fms", self.stats.rttMs) : "--ms"
-            let via = self.activeTransport.uppercased()
-            self.hostBadgeLabel.stringValue = "\(self.hostTitle) · \(rttStr)"
-            self.pillButton.title = "▾ \(self.hostTitle) · \(rttStr) · \(via)"
+            let path = self.activePathShort.isEmpty ? self.activeTransport.uppercased() : self.activePathShort
+            self.hostBadgeLabel.stringValue = "\(self.hostTitle) · \(path) · \(rttStr)"
+            self.pillButton.title = "▾ \(self.hostTitle) · \(path) · \(rttStr)"
+            if let win = self.window {
+                win.title = self.slot == 0
+                    ? "\(self.hostTitle) — \(path)"
+                    : "\(self.hostTitle) [显示器 \(self.slot + 1)] — \(path)"
+            }
         }
         refreshStatsHud()
     }
@@ -808,6 +861,7 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             var lines = [
                 "\(res) \(dyn) · \(enc)",
                 String(format: "%d fps · %@", self.stats.fps, rateStr),
+                "连接：\(self.activePathLabel)",
                 String(format: "RTT %.0f ms · 丢包 %.1f%% · %@%@", self.stats.rttMs, self.stats.lossPct, self.activeTransport.uppercased(), fecStr),
                 String(format: "采集 %.1f ms · 编码 %.1f ms%@", self.stats.captureMsP50, self.stats.encodeMsP50, encP99),
                 "声音：\(soundStr)\(micStr) · 模式：\(self.isGameMode ? "游戏" : "办公")",
@@ -1080,6 +1134,54 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
             menu.addItem(mi)
         }
 
+        menu.addItem(.separator())
+
+        let routeHeader = NSMenuItem(title: "寻址路径（当前：\(activePathShort)）", action: nil, keyEquivalent: "")
+        routeHeader.isEnabled = false
+        menu.addItem(routeHeader)
+
+        let hasRelays = !availableRelays.isEmpty
+        let routeModes: [(String, String, Bool)] = [
+            ("auto", "自动（直连 → P2P → 中继）", true),
+            ("direct", "仅直连 IP", true),
+            ("p2p", "P2P 打洞（不通退回中继）", hasRelays),
+            ("relay", "强制中继", hasRelays),
+        ]
+        for (key, label, enabled) in routeModes {
+            let mi = NSMenuItem(title: label, action: #selector(menuSetRouteMode(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = key
+            mi.state = (routeModePref == key) ? .on : .off
+            mi.isEnabled = enabled
+            menu.addItem(mi)
+        }
+
+        if hasRelays {
+            let relaySub = NSMenu(title: "中继服务器")
+            let autoRelay = NSMenuItem(title: "自动（延迟最低）", action: #selector(menuSetPreferredRelay(_:)), keyEquivalent: "")
+            autoRelay.target = self
+            autoRelay.representedObject = ""
+            autoRelay.state = preferredRelay.isEmpty ? .on : .off
+            relaySub.addItem(autoRelay)
+            relaySub.addItem(.separator())
+            for r in availableRelays {
+                let isCurrent = !activeRelayServer.isEmpty && (activeRelayServer.caseInsensitiveCompare(r) == .orderedSame || activeRelayServer.caseInsensitiveCompare("\(r):47101") == .orderedSame)
+                let title = isCurrent ? "\(r)（当前）" : r
+                let mi = NSMenuItem(title: title, action: #selector(menuSetPreferredRelay(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = r
+                mi.state = (preferredRelay.caseInsensitiveCompare(r) == .orderedSame) ? .on : .off
+                relaySub.addItem(mi)
+            }
+            let relayRoot = NSMenuItem(
+                title: preferredRelay.isEmpty ? "中继服务器：自动" : "中继服务器：\(preferredRelay)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            relayRoot.submenu = relaySub
+            menu.addItem(relayRoot)
+        }
+
         popupMenu(menu, below: pictureMenuBtn)
     }
 
@@ -1305,6 +1407,21 @@ final class RemoteDisplayWindowController: NSWindowController, NSWindowDelegate,
         guard let pref = sender.representedObject as? String else { return }
         transportPref = pref
         onTransportChanged?(pref)
+    }
+
+    @objc private func menuSetRouteMode(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        routeModePref = mode
+        onRouteChanged?(mode, preferredRelay)
+    }
+
+    @objc private func menuSetPreferredRelay(_ sender: NSMenuItem) {
+        guard let relay = sender.representedObject as? String else { return }
+        preferredRelay = relay
+        if !relay.isEmpty && routeModePref == "direct" {
+            routeModePref = "relay"
+        }
+        onRouteChanged?(routeModePref, preferredRelay)
     }
 
     @objc private func toggleSoundMute() {

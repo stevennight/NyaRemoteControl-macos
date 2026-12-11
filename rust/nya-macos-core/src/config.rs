@@ -45,6 +45,7 @@ pub struct Defaults {
     pub hdr: bool,
     pub transport: String,
     pub route_mode: String,
+    pub preferred_relay: String,
     /// macOS-specific: swap Command and Control keys for this host.
     pub swap_cmd_ctrl: bool,
 }
@@ -81,6 +82,7 @@ impl Default for Defaults {
             hdr: true,
             transport: "auto".into(),
             route_mode: "auto".into(),
+            preferred_relay: String::new(),
             swap_cmd_ctrl: false,
         }
     }

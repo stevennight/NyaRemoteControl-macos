@@ -48,6 +48,7 @@ pub struct StartConfig {
     pub vd_scale_percent: u32,
     pub transport: String,
     pub route_mode: String,
+    pub preferred_relay: String,
     pub last_direct_addr: String,
     pub relays: Vec<nya_transport::RelayNodeConfig>,
     pub video_transport: String,
@@ -87,6 +88,7 @@ impl Default for StartConfig {
             vd_scale_percent: 0,
             transport: "auto".into(),
             route_mode: "auto".into(),
+            preferred_relay: String::new(),
             last_direct_addr: String::new(),
             relays: Vec::new(),
             video_transport: "auto".into(),
@@ -114,6 +116,10 @@ pub enum NetCmd {
     },
     SetBitratePolicy(String),
     SetTransport(String),
+    SetRoute {
+        route_mode: String,
+        preferred_relay: String,
+    },
     ClientStats {
         decode_ms_p50: f32,
         render_ms_p50: f32,

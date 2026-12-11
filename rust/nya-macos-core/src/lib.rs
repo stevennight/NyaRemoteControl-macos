@@ -447,6 +447,21 @@ pub extern "C" fn nya_session_set_transport(session: *mut Session, transport: *c
 }
 
 #[no_mangle]
+pub extern "C" fn nya_session_set_route(
+    session: *mut Session,
+    route_mode: *const c_char,
+    preferred_relay: *const c_char,
+) {
+    if !session.is_null() {
+        let s = unsafe { &*session };
+        let _ = s.shared.cmds.send(NetCmd::SetRoute {
+            route_mode: cstr_to_string(route_mode),
+            preferred_relay: cstr_to_string(preferred_relay),
+        });
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nya_session_send_client_stats(
     session: *mut Session,
     decode_ms_p50: f32,

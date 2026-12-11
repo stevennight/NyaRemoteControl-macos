@@ -198,9 +198,21 @@ pub async fn run(
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
                     cmd = cmds.recv() => {
-                        if matches!(cmd, None | Some(NetCmd::Quit)) {
-                            shared.emit(json!({ "type": "disconnected", "reason": "" }));
-                            return;
+                        match cmd {
+                            None | Some(NetCmd::Quit) => {
+                                shared.emit(json!({ "type": "disconnected", "reason": "" }));
+                                return;
+                            }
+                            Some(NetCmd::SetTransport(t)) => {
+                                cfg.transport = t;
+                                attempt = 0;
+                            }
+                            Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                                cfg.route_mode = route_mode;
+                                cfg.preferred_relay = preferred_relay;
+                                attempt = 0;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -253,6 +265,7 @@ async fn run_once(
         pinned,
         relays: cfg.relays.clone(),
         route_mode: RouteMode::parse(&cfg.route_mode),
+        preferred_relay: (!cfg.preferred_relay.trim().is_empty()).then(|| cfg.preferred_relay.clone()),
         transport: TransportPref::from_setting(&cfg.transport, false),
     };
     let opened = match connect_smart(plan, identity).await {
@@ -396,6 +409,9 @@ async fn run_once(
         "direct_addr": opened.direct_addr.map(|a| a.to_string()).unwrap_or_default(),
         "transport": via,
         "path_label": path_kind.label(),
+        "path_short": path_kind.short_label(),
+        "relay_server": path_kind.relay_server().unwrap_or(""),
+        "p2p_fallback_notice": opened.p2p_fallback_notice.unwrap_or_default(),
     }));
 
     // Advertise ClientCaps.
@@ -757,6 +773,17 @@ async fn run_once(
                         if cfg.transport != transport {
                             cfg.transport = transport;
                             conn.close(0u32.into(), b"switch_transport");
+                            return LoopOutcome::SwitchTransport {
+                                learned_fp: Some(fp_hex),
+                                last_addr: Some(target_str),
+                            };
+                        }
+                    }
+                    NetCmd::SetRoute { route_mode, preferred_relay } => {
+                        if cfg.route_mode != route_mode || cfg.preferred_relay != preferred_relay {
+                            cfg.route_mode = route_mode;
+                            cfg.preferred_relay = preferred_relay;
+                            conn.close(0u32.into(), b"switch_route");
                             return LoopOutcome::SwitchTransport {
                                 learned_fp: Some(fp_hex),
                                 last_addr: Some(target_str),
