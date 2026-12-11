@@ -136,6 +136,7 @@ fn build_start_stream(cfg: &StartConfig, slot: u32, display_id: u32) -> pb::Star
 
 const BAD_LOSS_PCT: f32 = 10.0;
 const BAD_FOR: Duration = Duration::from_secs(20);
+const BAD_P2P_FOR: Duration = Duration::from_secs(12);
 
 enum LoopOutcome {
     UserQuit,
@@ -143,6 +144,7 @@ enum LoopOutcome {
         learned_fp: Option<String>,
         last_addr: Option<String>,
         prefer_tcp_reason: Option<String>,
+        fallback_relay_reason: Option<String>,
     },
     Dropped { err: anyhow::Error, learned_fp: Option<String>, last_addr: Option<String> },
     Fatal(anyhow::Error),
@@ -164,10 +166,14 @@ pub async fn run(
     let mut attempt: u32 = 0;
     let mut prefer_tcp_until: Option<std::time::Instant> = None;
     let mut tcp_hold = Duration::from_secs(600);
+    let mut avoid_p2p_until: Option<std::time::Instant> = None;
+    let mut p2p_hold = Duration::from_secs(600);
 
     loop {
-        let prefer_tcp = prefer_tcp_until.is_some_and(|t| std::time::Instant::now() < t);
-        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected, prefer_tcp).await {
+        let now = std::time::Instant::now();
+        let prefer_tcp = prefer_tcp_until.is_some_and(|t| now < t);
+        let avoid_p2p = avoid_p2p_until.is_some_and(|t| now < t);
+        match run_once(&identity, &mut cfg, &shared, &mut cmds, ever_connected, prefer_tcp, avoid_p2p).await {
             LoopOutcome::UserQuit => {
                 shared.emit(json!({ "type": "disconnected", "reason": "" }));
                 return;
@@ -181,6 +187,7 @@ pub async fn run(
                 learned_fp,
                 last_addr,
                 prefer_tcp_reason,
+                fallback_relay_reason,
             } => {
                 if let Some(fp) = learned_fp {
                     cfg.fingerprint = fp;
@@ -189,7 +196,13 @@ pub async fn run(
                     cfg.address = a;
                     cfg.addresses.clear();
                 }
-                if let Some(why) = prefer_tcp_reason {
+                if let Some(why) = fallback_relay_reason {
+                    avoid_p2p_until = Some(std::time::Instant::now() + p2p_hold);
+                    p2p_hold = (p2p_hold * 2).min(Duration::from_secs(3600));
+                    ever_connected = true;
+                    attempt = 0;
+                    shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": format!("{why}，正在切换至中继") }));
+                } else if let Some(why) = prefer_tcp_reason {
                     prefer_tcp_until = Some(std::time::Instant::now() + tcp_hold);
                     tcp_hold = (tcp_hold * 2).min(Duration::from_secs(3600));
                     ever_connected = true;
@@ -199,6 +212,7 @@ pub async fn run(
                     if cfg.transport.trim().eq_ignore_ascii_case("udp") {
                         prefer_tcp_until = None;
                     }
+                    avoid_p2p_until = None;
                     ever_connected = true;
                     attempt = 0;
                     shared.emit(json!({ "type": "reconnecting", "attempt": 1, "reason": "切换传输方式" }));
@@ -236,6 +250,7 @@ pub async fn run(
                                 attempt = 0;
                             }
                             Some(NetCmd::SetRoute { route_mode, preferred_relay }) => {
+                                avoid_p2p_until = None;
                                 cfg.route_mode = route_mode;
                                 cfg.preferred_relay = preferred_relay;
                                 attempt = 0;
@@ -256,6 +271,7 @@ async fn run_once(
     cmds: &mut mpsc::UnboundedReceiver<NetCmd>,
     is_reconnect: bool,
     prefer_tcp: bool,
+    avoid_p2p: bool,
 ) -> LoopOutcome {
     let mut candidates: Vec<String> = Vec::new();
     if !cfg.address.is_empty() {
@@ -289,11 +305,21 @@ async fn run_once(
         }
     };
 
+    let parsed_route = RouteMode::parse(&cfg.route_mode);
+    let has_usable_relay = cfg.relays.iter().any(|r| r.is_usable());
+    let effective_route = if avoid_p2p
+        && has_usable_relay
+        && matches!(parsed_route, RouteMode::Auto | RouteMode::P2p)
+    {
+        RouteMode::Relay
+    } else {
+        parsed_route
+    };
     let plan = ConnectPlan {
         direct_targets: candidates,
         pinned,
         relays: cfg.relays.clone(),
-        route_mode: RouteMode::parse(&cfg.route_mode),
+        route_mode: effective_route,
         preferred_relay: (!cfg.preferred_relay.trim().is_empty()).then(|| cfg.preferred_relay.clone()),
         transport: TransportPref::from_setting(&cfg.transport, prefer_tcp),
     };
@@ -737,22 +763,42 @@ async fn run_once(
             msg = read_msg::<pb::ControlMsg, _>(&mut ctl_rx, MAX_MESSAGE_LEN) => {
                 match msg {
                     Ok(Some(m)) => {
-                        if is_auto_transport && !path_kind.via_tcp() {
+                        if !path_kind.via_tcp() {
                             if let Some(Msg::ServerStats(ref s)) = m.msg {
                                 if s.slot == 0 {
-                                    if s.path_loss_pct >= BAD_LOSS_PCT {
-                                        let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
-                                        if since.elapsed() >= BAD_FOR {
-                                            let loss_pct = s.path_loss_pct;
-                                            conn.close(0u32.into(), b"udp_loss_switch_tcp");
-                                            return LoopOutcome::SwitchTransport {
-                                                learned_fp: Some(fp_hex),
-                                                last_addr: direct_last_addr,
-                                                prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
-                                            };
+                                    let is_p2p_with_relay = matches!(path_kind, PathKind::HolePunchedUdp) && has_usable_relay;
+                                    if is_p2p_with_relay {
+                                        if s.path_loss_pct >= BAD_LOSS_PCT {
+                                            let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
+                                            if since.elapsed() >= BAD_P2P_FOR {
+                                                let loss_pct = s.path_loss_pct;
+                                                conn.close(0u32.into(), b"p2p_loss_fallback_relay");
+                                                return LoopOutcome::SwitchTransport {
+                                                    learned_fp: Some(fp_hex),
+                                                    last_addr: direct_last_addr,
+                                                    prefer_tcp_reason: None,
+                                                    fallback_relay_reason: Some(format!("P2P 丢包严重（{loss_pct:.0}%）")),
+                                                };
+                                            }
+                                        } else {
+                                            bad_loss_since = None;
                                         }
-                                    } else {
-                                        bad_loss_since = None;
+                                    } else if is_auto_transport {
+                                        if s.path_loss_pct >= BAD_LOSS_PCT {
+                                            let since = *bad_loss_since.get_or_insert_with(std::time::Instant::now);
+                                            if since.elapsed() >= BAD_FOR {
+                                                let loss_pct = s.path_loss_pct;
+                                                conn.close(0u32.into(), b"udp_loss_switch_tcp");
+                                                return LoopOutcome::SwitchTransport {
+                                                    learned_fp: Some(fp_hex),
+                                                    last_addr: direct_last_addr,
+                                                    prefer_tcp_reason: Some(format!("UDP 丢包严重（{loss_pct:.0}%）")),
+                                                    fallback_relay_reason: None,
+                                                };
+                                            }
+                                        } else {
+                                            bad_loss_since = None;
+                                        }
                                     }
                                 }
                             }
@@ -834,6 +880,7 @@ async fn run_once(
                                 learned_fp: Some(fp_hex),
                                 last_addr: direct_last_addr,
                                 prefer_tcp_reason: None,
+                                fallback_relay_reason: None,
                             };
                         }
                     }
@@ -846,6 +893,7 @@ async fn run_once(
                                 learned_fp: Some(fp_hex),
                                 last_addr: direct_last_addr,
                                 prefer_tcp_reason: None,
+                                fallback_relay_reason: None,
                             };
                         }
                     }

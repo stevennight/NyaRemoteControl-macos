@@ -1387,8 +1387,6 @@ async fn handle_quic_client(
                         } else {
                             auto_kbps
                         };
-                        let max_kbps = path_kind.clamp_video_kbps(max_kbps);
-
                         let use_datagram = video_dgram_cap
                             && match pb::VideoTransport::try_from(cfg_req.video_transport)
                                 .unwrap_or(pb::VideoTransport::Auto)
@@ -1397,6 +1395,7 @@ async fn handle_quic_client(
                                 pb::VideoTransport::Stream => false,
                                 pb::VideoTransport::Auto => is_game,
                             };
+                        let max_kbps = path_kind.clamp_video_kbps_with_fec(max_kbps, use_datagram);
 
                         cfg_req.codec = chosen_codec as i32;
                         cfg_req.chroma = chosen_chroma as i32;
@@ -1429,21 +1428,14 @@ async fn handle_quic_client(
                                                 })
                                             })
                                             .collect();
-                                        json!({
+                                        let setup_cmd = json!({
                                             "virtual_screens": vscreens,
                                             "physical_off": ds.physical_off,
                                             "block_local_input": ds.block_local_input,
                                             "restore_now": false,
-                                        })
-                                    } else {
-                                        json!({
-                                            "virtual_screens": [],
-                                            "physical_off": false,
-                                            "block_local_input": false,
-                                            "restore_now": false,
-                                        })
-                                    };
-                                    let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
+                                        });
+                                        let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
+                                    }
                                 }
                                 if let Some(info) = &mut st.agent_info {
                                     let codec_label = match chosen_codec {
@@ -2099,6 +2091,7 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                         server_name: st.cfg.display_name(),
                         platform: "macos".into(),
                         listen_port: port,
+                        transport: nya_transport::RelayTransport::parse(&st.cfg.relay_transport),
                     });
                 }
             }
