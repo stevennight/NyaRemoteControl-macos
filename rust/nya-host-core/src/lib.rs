@@ -3,6 +3,7 @@
 
 pub mod install;
 pub mod invite;
+pub mod update;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

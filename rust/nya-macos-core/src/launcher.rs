@@ -3,8 +3,12 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender};
+use nya_host_core::install::send_control_cmd;
+use nya_host_core::update::{self as gh, LaunchOptions, Release, UpdateInfo};
 use nya_transport::connect::{
     format_fp_address, is_fp_address, query_relays_and_discovery, DiscoveredHost, DiscoveryReport,
 };
@@ -14,11 +18,24 @@ use serde_json::{json, Value};
 
 use crate::config::{computer_name, ClientConfig, Defaults};
 
-pub struct AppController {
+#[derive(Default)]
+struct ClientUpdates {
+    info: UpdateInfo,
+    release: Option<Release>,
+}
+
+struct AppInner {
     data_dir: PathBuf,
     decode_summary: String,
     cfg: Mutex<ClientConfig>,
     discovery: Mutex<(bool, DiscoveryReport)>,
+    updates: Mutex<ClientUpdates>,
+    events_tx: Sender<Value>,
+}
+
+pub struct AppController {
+    inner: Arc<AppInner>,
+    events_rx: Receiver<Value>,
     rt: tokio::runtime::Runtime,
 }
 
@@ -37,39 +54,25 @@ struct HostJs<'a> {
     online: Option<bool>,
 }
 
-impl AppController {
-    pub fn new(data_dir: PathBuf, decode_summary: String) -> Self {
-        let cfg = ClientConfig::load(&data_dir).unwrap_or_default();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("AppController tokio runtime");
-        Self {
-            data_dir,
-            decode_summary,
-            cfg: Mutex::new(cfg),
-            discovery: Mutex::new((false, DiscoveryReport::default())),
-            rt,
-        }
-    }
-
-    pub fn state_json(&self) -> Value {
+impl AppInner {
+    fn state_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap();
         self.state_from_cfg(&cfg)
     }
 
-    fn refresh_discovery_now(&self, relays: &[RelayNodeConfig], discovery_key: &str) {
-        if relays.iter().all(|r| !r.is_usable()) {
-            *self.discovery.lock().unwrap() = (false, DiscoveryReport::default());
-            return;
-        }
-        let rep = self
-            .rt
-            .block_on(query_relays_and_discovery(relays, discovery_key));
-        let has_key = !discovery_key.trim().is_empty()
-            && rep.relays.iter().any(|r| r.state == "online");
-        *self.discovery.lock().unwrap() = (has_key, rep);
+    fn push_state(&self) {
+        let _ = self.events_tx.send(json!({
+            "kind": "state",
+            "data": self.state_json(),
+        }));
+    }
+
+    fn emit_notice(&self, level: &str, text: impl Into<String>) {
+        let _ = self.events_tx.send(json!({
+            "kind": "notice",
+            "level": level,
+            "text": text.into(),
+        }));
     }
 
     fn local_host_fingerprint(&self) -> Option<String> {
@@ -99,6 +102,7 @@ impl AppController {
 
     fn state_from_cfg(&self, cfg: &ClientConfig) -> Value {
         let (has_presence, rep) = self.discovery.lock().unwrap().clone();
+        let update_info = self.updates.lock().unwrap().info.clone();
         let online_set: HashSet<String> = rep
             .online_fingerprints
             .iter()
@@ -153,7 +157,7 @@ impl AppController {
             "check_updates": cfg.check_updates,
             "close_to_tray": cfg.close_to_tray,
             "autostart": cfg.autostart,
-            "update": { "state": "idle" },
+            "update": update_info,
             "decode": self.decode_summary,
             "hosts": hosts,
             "defaults": cfg.defaults,
@@ -164,13 +168,59 @@ impl AppController {
             "discovered": unpaired_discovered,
         })
     }
+}
+
+impl AppController {
+    pub fn new(data_dir: PathBuf, decode_summary: String) -> Self {
+        let cfg = ClientConfig::load(&data_dir).unwrap_or_default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("AppController tokio runtime");
+        let (events_tx, events_rx) = crossbeam_channel::unbounded();
+        let inner = Arc::new(AppInner {
+            data_dir,
+            decode_summary,
+            cfg: Mutex::new(cfg),
+            discovery: Mutex::new((false, DiscoveryReport::default())),
+            updates: Mutex::new(ClientUpdates::default()),
+            events_tx,
+        });
+        Self {
+            inner,
+            events_rx,
+            rt,
+        }
+    }
+
+    pub fn poll_event(&self, timeout: Duration) -> Option<Value> {
+        self.events_rx.recv_timeout(timeout).ok()
+    }
+
+    pub fn state_json(&self) -> Value {
+        self.inner.state_json()
+    }
+
+    fn refresh_discovery_now(&self, relays: &[RelayNodeConfig], discovery_key: &str) {
+        if relays.iter().all(|r| !r.is_usable()) {
+            *self.inner.discovery.lock().unwrap() = (false, DiscoveryReport::default());
+            return;
+        }
+        let rep = self
+            .rt
+            .block_on(query_relays_and_discovery(relays, discovery_key));
+        let has_key = !discovery_key.trim().is_empty()
+            && rep.relays.iter().any(|r| r.state == "online");
+        *self.inner.discovery.lock().unwrap() = (has_key, rep);
+    }
 
     pub fn call(&self, cmd: &str, args: Value) -> Result<Value, String> {
         match cmd {
             "state" => {
                 let (relays, dkey, should_probe) = {
-                    let cfg = self.cfg.lock().unwrap();
-                    let probed = self.discovery.lock().unwrap().1.relays.is_empty();
+                    let cfg = self.inner.cfg.lock().unwrap();
+                    let probed = self.inner.discovery.lock().unwrap().1.relays.is_empty();
                     (
                         cfg.relays.clone(),
                         cfg.discovery_key.clone(),
@@ -182,9 +232,18 @@ impl AppController {
                 }
                 Ok(self.state_json())
             }
+            "update_check" => {
+                let silent = args.get("silent").and_then(Value::as_bool).unwrap_or(false);
+                self.start_update_check(silent);
+                Ok(self.state_json())
+            }
+            "update_apply" => {
+                self.start_update_apply()?;
+                Ok(self.state_json())
+            }
             "refresh_discovery" => {
                 let (relays, dkey) = {
-                    let cfg = self.cfg.lock().unwrap();
+                    let cfg = self.inner.cfg.lock().unwrap();
                     (cfg.relays.clone(), cfg.discovery_key.clone())
                 };
                 self.refresh_discovery_now(&relays, &dkey);
@@ -200,10 +259,10 @@ impl AppController {
                 }
                 let req: Req = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 {
-                    let mut cfg = self.cfg.lock().unwrap();
+                    let mut cfg = self.inner.cfg.lock().unwrap();
                     cfg.relays = req.relays.clone();
                     cfg.discovery_key = req.discovery_key.trim().to_owned();
-                    cfg.save(&self.data_dir)
+                    cfg.save(&self.inner.data_dir)
                         .map_err(|e| format!("保存失败：{e:#}"))?;
                 }
                 self.refresh_discovery_now(&req.relays, req.discovery_key.trim());
@@ -216,7 +275,7 @@ impl AppController {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 let Some(idx) = cfg.find_host_index(addr) else {
                     return Err(format!("未找到设备：{addr}"));
                 };
@@ -242,9 +301,9 @@ impl AppController {
                 if old_was_addr_name && !is_fp_address(&target_addr) {
                     cfg.hosts[idx].name = target_addr;
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "start_page" => Ok(Value::Null),
             "save_defaults" => {
@@ -255,7 +314,7 @@ impl AppController {
                     address: Option<String>,
                 }
                 let req: Req = serde_json::from_value(args).map_err(|e| e.to_string())?;
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 if let Some(addr) = req.address {
                     if let Some(idx) = cfg.find_host_index(&addr) {
                         cfg.hosts[idx].settings = Some(req.defaults);
@@ -265,19 +324,19 @@ impl AppController {
                 } else {
                     cfg.defaults = req.defaults;
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "reset_host_settings" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 if let Some(idx) = cfg.find_host_index(addr) {
                     cfg.hosts[idx].settings = None;
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "add_host" | "save_host" => {
                 let addr = args
@@ -289,7 +348,7 @@ impl AppController {
                 if addr.is_empty() {
                     return Err("请输入被控端地址".into());
                 }
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.upsert_host(addr, name, None);
                 if let Some(n) = name.filter(|s| !s.is_empty()) {
                     if let Some(idx) = cfg.find_host_index(addr) {
@@ -297,9 +356,9 @@ impl AppController {
                         cfg.hosts[idx].custom_name = true;
                     }
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "rename_host" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
@@ -308,7 +367,7 @@ impl AppController {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 let Some(idx) = cfg.find_host_index(addr) else {
                     return Err(format!("未找到设备：{addr}"));
                 };
@@ -324,17 +383,17 @@ impl AppController {
                     h.custom_name = true;
                     h.name = name.to_owned();
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "remove_host" | "delete_host" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.hosts.retain(|h| h.address != addr);
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "set_client_name" => {
                 let name = args
@@ -342,60 +401,60 @@ impl AppController {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.client_name = name.to_owned();
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "set_check_updates" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.check_updates = on;
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "set_close_to_tray" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.close_to_tray = on;
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "set_autostart" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(false);
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.autostart = on;
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "record_connected" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
                 let server_name = args.get("server_name").and_then(Value::as_str);
                 let fp = args.get("fingerprint").and_then(Value::as_str);
                 let direct_addr = args.get("direct_addr").and_then(Value::as_str);
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 cfg.upsert_host_with_direct(addr, server_name, fp, direct_addr);
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "clear_fingerprint" => {
                 let addr = args.get("address").and_then(Value::as_str).ok_or("缺少 address")?;
-                let mut cfg = self.cfg.lock().unwrap();
+                let mut cfg = self.inner.cfg.lock().unwrap();
                 if let Some(idx) = cfg.find_host_index(addr) {
                     cfg.hosts[idx].fingerprint.clear();
                 }
-                cfg.save(&self.data_dir)
+                cfg.save(&self.inner.data_dir)
                     .map_err(|e| format!("保存失败：{e:#}"))?;
-                Ok(self.state_from_cfg(&cfg))
+                Ok(self.inner.state_from_cfg(&cfg))
             }
             "effective_settings" => {
                 let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
-                let cfg = self.cfg.lock().unwrap();
+                let cfg = self.inner.cfg.lock().unwrap();
                 let idx = cfg.find_host_index(addr);
                 let settings = idx
                     .and_then(|i| cfg.hosts[i].settings.clone())
@@ -423,6 +482,189 @@ impl AppController {
             }
             _ => Err(format!("未实现的命令：{cmd}")),
         }
+    }
+
+    fn start_update_check(&self, silent: bool) {
+        {
+            let mut u = self.inner.updates.lock().unwrap();
+            if u.info.busy() {
+                return;
+            }
+            if !silent {
+                u.info.state = "checking".into();
+                u.info.message.clear();
+            }
+        }
+        if !silent {
+            self.inner.push_state();
+        }
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            let res = gh::latest(&gh::effective_repo());
+            {
+                let mut u = inner.updates.lock().unwrap();
+                u.info.current = env!("CARGO_PKG_VERSION").into();
+                match res {
+                    Ok(rel) => {
+                        let newer = gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION"));
+                        u.info.state = if newer { "available" } else { "up_to_date" }.into();
+                        u.info.latest = rel.version.clone();
+                        u.info.notes = rel.notes.clone();
+                        u.info.page = rel.page.clone();
+                        u.info.checked_unix = gh::unix_now();
+                        u.info.progress = 0;
+                        u.info.message.clear();
+                        u.release = newer.then_some(rel);
+                    }
+                    Err(e) => {
+                        tracing::warn!("update check failed: {e:#}");
+                        if silent {
+                            u.info.state = "idle".into();
+                        } else {
+                            u.info.state = "failed".into();
+                            u.info.message = format!("检查更新失败：{e:#}");
+                        }
+                    }
+                }
+            }
+            inner.push_state();
+        });
+    }
+
+    fn start_update_apply(&self) -> Result<(), String> {
+        let rel = {
+            let u = self.inner.updates.lock().unwrap();
+            if u.info.busy() {
+                return Err("正在检查或下载更新，请稍候".into());
+            }
+            u.release.clone().ok_or_else(|| "没有可安装的新版本".to_owned())?
+        };
+
+        let Some(app_bundle) = gh::current_app_bundle() else {
+            let _ = self.inner.events_tx.send(json!({
+                "kind": "open_url",
+                "url": rel.page,
+            }));
+            return Err("当前不是从 .app 应用包运行（开发构建），已打开发布页手动下载".into());
+        };
+        if gh::is_on_dmg_volume(&app_bundle) {
+            let _ = self.inner.events_tx.send(json!({
+                "kind": "open_url",
+                "url": rel.page,
+            }));
+            return Err("当前正在只读 DMG 卷宗内运行，请先将 NyaRemoteControl 拖入“应用程序”文件夹；已打开发布页".into());
+        }
+
+        {
+            let mut u = self.inner.updates.lock().unwrap();
+            u.info.state = "downloading".into();
+            u.info.progress = 0;
+            u.info.message.clear();
+        }
+        self.inner.push_state();
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            let work_dir = gh::user_update_dir();
+            let dl_dir = work_dir.join("download");
+            let total_hint = rel.installer.size.max(1);
+            let mut last_pct = 0u32;
+
+            let step = (|| -> anyhow::Result<()> {
+                let dmg = gh::download_installer(&rel, &dl_dir, &mut |done, total| {
+                    let pct = (done * 100 / total.unwrap_or(total_hint).max(1)).min(100) as u32;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        inner.updates.lock().unwrap().info.progress = pct;
+                        inner.push_state();
+                    }
+                })?;
+
+                {
+                    let mut u = inner.updates.lock().unwrap();
+                    u.info.state = "installing".into();
+                    u.info.progress = 100;
+                    u.info.message = "正在后台静默安装，完成后会自动重新打开…".into();
+                }
+                inner.push_state();
+
+                let my_pid = std::process::id();
+                let my_uid = unsafe { libc::geteuid() };
+                let has_service = gh::service_plist_installed();
+                let parent_writable = app_bundle.parent().is_some_and(gh::dir_is_writable);
+
+                if has_service {
+                    // Try passwordless handoff to the running root LaunchDaemon first
+                    // (daemon copies DMG into 0700 dir and re-verifies SHA-256 against GitHub).
+                    let daemon_try = send_control_cmd(
+                        "update_apply_dmg",
+                        json!({
+                            "dmg_path": dmg.to_string_lossy(),
+                            "app_bundle": app_bundle.to_string_lossy(),
+                            "wait_pid": my_pid,
+                            "relaunch_uid": my_uid,
+                        }),
+                    );
+                    if daemon_try.is_err() {
+                        gh::launch_elevated_updater_via_osascript(&LaunchOptions {
+                            installer: dmg,
+                            app_bundle,
+                            work_dir,
+                            from: env!("CARGO_PKG_VERSION").into(),
+                            to: rel.version.clone(),
+                            service: true,
+                            wait_pid: Some(my_pid),
+                            relaunch_gui: true,
+                            relaunch_uid: Some(my_uid),
+                        })?;
+                    }
+                } else if parent_writable {
+                    gh::launch_detached_updater(&LaunchOptions {
+                        installer: dmg,
+                        app_bundle,
+                        work_dir,
+                        from: env!("CARGO_PKG_VERSION").into(),
+                        to: rel.version.clone(),
+                        service: false,
+                        wait_pid: Some(my_pid),
+                        relaunch_gui: true,
+                        relaunch_uid: Some(my_uid),
+                    })?;
+                } else {
+                    gh::launch_elevated_updater_via_osascript(&LaunchOptions {
+                        installer: dmg,
+                        app_bundle,
+                        work_dir,
+                        from: env!("CARGO_PKG_VERSION").into(),
+                        to: rel.version.clone(),
+                        service: false,
+                        wait_pid: Some(my_pid),
+                        relaunch_gui: true,
+                        relaunch_uid: Some(my_uid),
+                    })?;
+                }
+                Ok(())
+            })();
+
+            match step {
+                Ok(()) => {
+                    let _ = inner.events_tx.send(json!({ "kind": "quit_for_update" }));
+                }
+                Err(e) => {
+                    let msg = format!("更新失败：{e:#}");
+                    {
+                        let mut u = inner.updates.lock().unwrap();
+                        u.info.state = "available".into();
+                        u.info.message = msg.clone();
+                    }
+                    inner.push_state();
+                    inner.emit_notice("error", msg);
+                }
+            }
+        });
+
+        Ok(())
     }
 }
 
@@ -452,5 +694,127 @@ fn query_daemon_fingerprint(sock_path: &str, cmd: &str) -> Option<String> {
         Some(fp.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn launcher_update_check_and_verified_download_e2e() {
+        let dmg_payload = b"fake-dmg-binary-payload-for-sha256-check".repeat(128);
+        let tmp = std::env::temp_dir().join(format!("nya-launcher-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp_dmg = tmp.join("seed.dmg");
+        std::fs::write(&tmp_dmg, &dmg_payload).unwrap();
+        let expected_sha = gh::sha256_file(&tmp_dmg).unwrap();
+
+        let arch_suffix = if std::env::consts::ARCH == "x86_64" {
+            "x86_64"
+        } else {
+            "arm64"
+        };
+        let dmg_name = format!("NyaRemoteControl_9.9.9_macos-{arch_suffix}.dmg");
+        let sha_name = format!("{dmg_name}.sha256");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let release_json = json!({
+            "tag_name": "v9.9.9",
+            "body": "- Silent DMG update test",
+            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": dmg_name,
+                    "browser_download_url": format!("{base}/dl/{dmg_name}"),
+                    "size": dmg_payload.len(),
+                },
+                {
+                    "name": sha_name,
+                    "browser_download_url": format!("{base}/dl/{sha_name}"),
+                    "size": expected_sha.len() + 2 + dmg_name.len(),
+                }
+            ]
+        })
+        .to_string();
+
+        let sha_body = format!("{expected_sha}  {dmg_name}\n");
+        let dmg_clone = dmg_payload.clone();
+        let dmg_path_route = format!("/dl/{dmg_name}");
+        let sha_path_route = format!("/dl/{sha_name}");
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (ctype, body): (&str, Vec<u8>) = if path.ends_with("/releases/latest") {
+                    ("application/json", release_json.as_bytes().to_vec())
+                } else if path == sha_path_route {
+                    ("text/plain", sha_body.as_bytes().to_vec())
+                } else if path == dmg_path_route {
+                    ("application/octet-stream", dmg_clone.clone())
+                } else {
+                    let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(hdr.as_bytes());
+                    continue;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        std::env::set_var("NYA_UPDATE_API_BASE", &base);
+        std::env::set_var("NYA_UPDATE_ALLOW_CUSTOM_URL", "1");
+
+        let ctrl = AppController::new(tmp.join("client_data"), "VideoToolbox".into());
+        let initial = ctrl.call("update_check", json!({})).unwrap();
+        assert_eq!(initial["update"]["state"], "checking");
+
+        // Wait for async "available" state push
+        let mut final_state = None;
+        for _ in 0..20 {
+            if let Some(ev) = ctrl.poll_event(Duration::from_millis(250)) {
+                if ev["kind"] == "state" && ev["data"]["update"]["state"] == "available" {
+                    final_state = Some(ev["data"].clone());
+                    break;
+                }
+            }
+        }
+        let st = final_state.expect("expected update available event");
+        assert_eq!(st["update"]["latest"], "9.9.9");
+        assert_eq!(st["update"]["notes"], "- Silent DMG update test");
+
+        // Verify streaming DMG download & SHA-256 verification against mock server
+        let rel = gh::latest(&gh::effective_repo()).unwrap();
+        let mut saw_progress = false;
+        let downloaded = gh::download_installer(&rel, &tmp.join("dl"), &mut |done, _total| {
+            if done > 0 {
+                saw_progress = true;
+            }
+        })
+        .unwrap();
+        assert!(saw_progress);
+        assert_eq!(std::fs::read(&downloaded).unwrap(), dmg_payload);
+
+        std::env::remove_var("NYA_UPDATE_API_BASE");
+        std::env::remove_var("NYA_UPDATE_ALLOW_CUSTOM_URL");
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

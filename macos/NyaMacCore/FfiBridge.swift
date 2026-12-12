@@ -34,6 +34,12 @@ public final class NyaAppClient {
         }
     }
 
+    public func pollEvent(timeoutMs: Int32 = 300) -> String? {
+        guard let h = handle, let raw = nya_app_poll_event(h, timeoutMs) else { return nil }
+        defer { nya_string_free(raw) }
+        return String(cString: raw)
+    }
+
     public static func parseInvite(_ text: String) -> String? {
         return text.withCString { ptr in
             guard let raw = nya_parse_invite(ptr) else { return nil }

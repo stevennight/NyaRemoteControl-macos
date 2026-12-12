@@ -118,7 +118,23 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> 5. Ad-hoc codesigning bundle..."
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    # Prefer a stable local or Apple signing certificate so macOS TCC (Screen Recording / Accessibility)
+    # permissions survive app updates instead of being invalidated by a changing ad-hoc CDHash.
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application|Apple Development|NyaRemoteControl/ { print $2; exit }' || true)"
+fi
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID="-"
+    echo "==> 5. Ad-hoc codesigning bundle (tip: set CODESIGN_IDENTITY or create a local 'NyaRemoteControl' code-signing cert in Keychain Access so TCC permissions persist across updates)..."
+else
+    echo "==> 5. Codesigning bundle with identity: $SIGN_ID ..."
+fi
+
+codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/nya-host-daemon"
+codesign --force --sign "$SIGN_ID" "$APP_DIR/Contents/Helpers/nya-server"
+codesign --force --sign "$SIGN_ID" "$AGENT_APP_DIR"
+codesign --force --sign "$SIGN_ID" "$APP_DIR"
 
 echo "==> Done: $APP_DIR"

@@ -143,8 +143,10 @@ final class HostServiceManager {
                 clientsVal = dict["clients"] ?? []
                 if let stDict = dict["status"] as? [String: Any],
                    let hostDict = stDict["host"] as? [String: Any] {
-                    if let agentSr = hostDict["screen_recording"] as? Bool { localSr = localSr || agentSr }
-                    if let agentAx = hostDict["accessibility"] as? Bool { localAx = localAx || agentAx }
+                    // When the live host agent is connected, its TCC status is authoritative
+                    // because NyaHostAgent.app is the process that captures the screen and injects input.
+                    if let agentSr = hostDict["screen_recording"] as? Bool { localSr = agentSr }
+                    if let agentAx = hostDict["accessibility"] as? Bool { localAx = agentAx }
                 }
             }
         } else {
@@ -154,8 +156,8 @@ final class HostServiceManager {
                 live = true
                 statusVal = stDict
                 if let hostDict = stDict["host"] as? [String: Any] {
-                    if let agentSr = hostDict["screen_recording"] as? Bool { localSr = localSr || agentSr }
-                    if let agentAx = hostDict["accessibility"] as? Bool { localAx = localAx || agentAx }
+                    if let agentSr = hostDict["screen_recording"] as? Bool { localSr = agentSr }
+                    if let agentAx = hostDict["accessibility"] as? Bool { localAx = agentAx }
                 }
             }
         }
@@ -220,8 +222,14 @@ final class HostServiceManager {
             completion(.success(NSNull()))
 
         case "check_permissions":
-            onSnapshotChanged?()
-            completion(.success(NSNull()))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                self.refreshHostAgentIfPermissionsChanged()
+                DispatchQueue.main.async {
+                    self.onSnapshotChanged?()
+                    completion(.success(NSNull()))
+                }
+            }
 
         case "enable":
             runBusyJob(label: "开启远程控制", completion: completion) { [weak self] in
@@ -427,22 +435,97 @@ final class HostServiceManager {
 
     // MARK: - TCC Permissions
 
+    private func hostAgentBinaryURL() -> URL? {
+        if let helper = bundledHelperURL(name: "NyaHostAgent.app/Contents/MacOS/nya-host-agent"),
+           FileManager.default.isExecutableFile(atPath: helper.path) {
+            return helper
+        }
+        let installed = URL(fileURLWithPath: "/Applications/NyaRemoteControl.app/Contents/Helpers/NyaHostAgent.app/Contents/MacOS/nya-host-agent")
+        if FileManager.default.isExecutableFile(atPath: installed.path) {
+            return installed
+        }
+        return nil
+    }
+
+    /// Spawn a fresh `nya-host-agent --check` process: macOS caches `CGPreflightScreenCaptureAccess()`
+    /// per-process until restart, so if the fresh process sees permission granted while the running
+    /// agent still reports false, restart the Aqua LaunchAgent (`launchctl kickstart -k`) without sudo.
+    private func refreshHostAgentIfPermissionsChanged() {
+        guard let agentUrl = hostAgentBinaryURL() else { return }
+        let proc = Process()
+        proc.executableURL = agentUrl
+        proc.arguments = ["--check"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return
+        }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let freshSr = out.contains("screenRecording=true")
+        let freshAx = out.contains("accessibility=true")
+
+        var runningSr = false
+        var runningAx = false
+        if case .success(let val) = daemonClient.send(cmd: "status_public"),
+           let stDict = val as? [String: Any],
+           let hostDict = stDict["host"] as? [String: Any] {
+            runningSr = hostDict["screen_recording"] as? Bool ?? false
+            runningAx = hostDict["accessibility"] as? Bool ?? false
+        }
+
+        if (freshSr && !runningSr) || (freshAx && !runningAx) {
+            let kick = Process()
+            kick.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            kick.arguments = ["kickstart", "-k", "gui/\(getuid())/com.nyaremote.host.agent.aqua"]
+            kick.standardOutput = FileHandle.nullDevice
+            kick.standardError = FileHandle.nullDevice
+            try? kick.run()
+            kick.waitUntilExit()
+            Thread.sleep(forTimeInterval: 0.45)
+        }
+    }
+
     func openSystemPermissionPane(kind: String) {
-        DispatchQueue.main.async {
-            switch kind {
-            case "screen_recording":
-                _ = CGRequestScreenCaptureAccess()
-                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                    NSWorkspace.shared.open(u)
+        let agentUrl = hostAgentBinaryURL()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let agentUrl {
+                let flag: String? = {
+                    switch kind {
+                    case "screen_recording": return "--request-screen-recording"
+                    case "accessibility": return "--request-accessibility"
+                    default: return nil
+                    }
+                }()
+                if let flag {
+                    let p = Process()
+                    p.executableURL = agentUrl
+                    p.arguments = [flag]
+                    p.standardOutput = FileHandle.nullDevice
+                    p.standardError = FileHandle.nullDevice
+                    try? p.run()
+                    p.waitUntilExit()
                 }
-            case "accessibility":
-                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(opts)
-                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                    NSWorkspace.shared.open(u)
+            }
+            DispatchQueue.main.async {
+                switch kind {
+                case "screen_recording":
+                    _ = CGRequestScreenCaptureAccess()
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                        NSWorkspace.shared.open(u)
+                    }
+                case "accessibility":
+                    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                    _ = AXIsProcessTrustedWithOptions(opts)
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(u)
+                    }
+                default:
+                    break
                 }
-            default:
-                break
             }
         }
     }

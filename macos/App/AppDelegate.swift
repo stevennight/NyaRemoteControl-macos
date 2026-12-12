@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastDecodeMs: Float = 0
     private var statsLock = NSLock()
     private var lastSentVirtualSize: (UInt32, UInt32) = (0, 0)
+    private var appStopping: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -65,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let webRoot = resolveWebRoot()
         self.launcher = WebUiWindowController(appClient: appClient, webRoot: webRoot)
+        startAppEventLoop()
 
         // Sync initial close_to_tray & check_updates settings from config.toml
         let initRaw = appClient.call(cmd: "state", argsJson: "null")
@@ -73,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            let st = root["data"] as? [String: Any] {
             self.launcher.closeToTray = st["close_to_tray"] as? Bool ?? true
             if st["check_updates"] as? Bool ?? true {
-                checkForUpdatesInBackground()
+                _ = appClient.call(cmd: "update_check", argsJson: #"{"silent":true}"#)
             }
         }
         self.launcher.onConnectRequest = { [weak self] addr, name in
@@ -170,12 +172,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.activate(ignoringOtherApps: true)
             },
             onQuit: { [weak self] in
+                self?.appStopping = true
                 self?.stopSession()
                 self?.hostService.lock()
                 self?.launcher.closeToTray = false
                 NSApp.terminate(nil)
             }
         )
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        appStopping = true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -876,24 +883,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func checkForUpdatesInBackground() {
-        guard let url = URL(string: "https://api.github.com/repos/stevennight/NyaRemoteControl-macos/releases/latest") else { return }
-        let localVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
-        var req = URLRequest(url: url, timeoutInterval: 8)
-        req.setValue("NyaRemoteControl-macos/\(localVer)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
-            guard let self,
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tag = obj["tag_name"] as? String else { return }
-            let remoteVer = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            if remoteVer != localVer && !remoteVer.isEmpty {
-                let htmlUrl = obj["html_url"] as? String ?? "https://github.com/stevennight/NyaRemoteControl-macos/releases"
-                ClientLogger.log("[Update] New version available: \(remoteVer) (local \(localVer))")
-                self.launcher.emit(event: "update", payload: ["version": remoteVer, "url": htmlUrl])
+    private func startAppEventLoop() {
+        guard let client = self.appClient else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while self?.appStopping == false {
+                guard let raw = client.pollEvent(timeoutMs: 300),
+                      let data = raw.data(using: .utf8),
+                      let ev = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let kind = ev["kind"] as? String else {
+                    continue
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    switch kind {
+                    case "state":
+                        if let stateObj = ev["data"] {
+                            self.launcher.emit(event: "state", payload: stateObj)
+                        }
+                    case "notice":
+                        let level = ev["level"] as? String ?? "info"
+                        let text = ev["text"] as? String ?? ""
+                        if !text.isEmpty {
+                            self.launcher.emit(event: "notice", payload: ["kind": level, "text": text])
+                        }
+                    case "open_url":
+                        if let s = ev["url"] as? String, let u = URL(string: s) {
+                            NSWorkspace.shared.open(u)
+                        }
+                    case "quit_for_update":
+                        ClientLogger.log("[Update] Quitting application for silent background update...")
+                        self.appStopping = true
+                        self.stopSession()
+                        self.hostService.lock()
+                        self.launcher.closeToTray = false
+                        NSApp.terminate(nil)
+                    default:
+                        break
+                    }
+                }
             }
-        }.resume()
+        }
     }
 
     private func persistCurrentHostSettings(_ patch: [String: Any]) {

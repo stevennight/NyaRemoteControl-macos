@@ -54,7 +54,9 @@ defer { try? FileManager.default.removeItem(atPath: tmp) }
 let app = NyaAppClient(dataDir: tmp, decodeSummary: "VideoToolbox HEVC/H264")
 let resp = app.call(cmd: "state", argsJson: "null")
 expect(resp.contains("\"platform\":\"macos\""), "FFI state reports platform=macos")
+expect(resp.contains("\"update\":{"), "FFI state includes structured update object")
 expect(resp.contains("\"ok\":true"), "FFI state ok=true")
+expect(app.pollEvent(timeoutMs: 10) == nil, "FFI pollEvent times out cleanly when idle")
 print("PASS testRustAppFfiRoundTrip")
 
 // 5. Real VideoToolbox H.264 & HEVC encode -> Annex-B -> VideoToolboxDecoder decode test

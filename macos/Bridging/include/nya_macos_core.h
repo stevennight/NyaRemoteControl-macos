@@ -47,6 +47,10 @@ void nya_app_free(NyaAppHandle *app);
 /// Caller must free with `nya_string_free`.
 char *nya_app_call_json(NyaAppHandle *app, const char *cmd, const char *args_json);
 
+/// Poll the next asynchronous launcher event (`state`, `notice`, `open_url`, `quit_for_update`)
+/// as JSON, blocking up to `timeout_ms`. Returns NULL on timeout. Caller must free with `nya_string_free`.
+char *nya_app_poll_event(NyaAppHandle *app, int32_t timeout_ms);
+
 /// Parse a `nyaremote://pair?...` invite link from arbitrary text.
 /// Returns JSON `{"name","addresses","fingerprint","link"}` or NULL if none found.
 char *nya_parse_invite(const char *text);

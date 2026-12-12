@@ -11,6 +11,7 @@ name = "nya_macos_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+nya-host-core = { path = "../nya-host-core" }
 nya-proto = { path = "../../../common/crates/nya-proto" }
 nya-transport = { path = "../../../common/crates/nya-transport" }
 

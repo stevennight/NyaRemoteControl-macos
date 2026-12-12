@@ -135,10 +135,31 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         hdr10: Bool = false,
         virtualDisplayIds: [CGDirectDisplayID] = []
     ) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        // When displayId is 0 (auto/default) and virtual displays are active, prefer the first virtual display.
+        let desiredId: CGDirectDisplayID = {
+            if let id = displayId, id != 0 { return id }
+            if let firstVirt = virtualDisplayIds.first { return firstVirt }
+            return CGMainDisplayID()
+        }()
+
+        // A freshly created CGVirtualDisplay can take ~100–300 ms to appear in SCShareableContent.
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        if desiredId != 0 && !content.displays.contains(where: { $0.displayID == desiredId }) {
+            for _ in 0..<12 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                if content.displays.contains(where: { $0.displayID == desiredId }) {
+                    break
+                }
+            }
+        }
+
         let target: SCDisplay
-        if let id = displayId, id != 0, let matched = content.displays.first(where: { $0.displayID == id }) {
+        if desiredId != 0, let matched = content.displays.first(where: { $0.displayID == desiredId }) {
             target = matched
+        } else if let firstVirt = virtualDisplayIds.first,
+                  let virtMatch = content.displays.first(where: { $0.displayID == firstVirt }) {
+            target = virtMatch
         } else if let mainMatch = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) {
             target = mainMatch
         } else if let first = content.displays.first {

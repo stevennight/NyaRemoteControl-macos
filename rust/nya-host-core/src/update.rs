@@ -1,0 +1,1509 @@
+//! Self-update for macOS (`NyaRemoteControl.app` + optional `LaunchDaemon` / `LaunchAgent` host service):
+//!
+//! 1. Query GitHub Releases (`stevennight/NyaRemoteControl-macos`), compare SemVer versions,
+//!    and select the `.dmg` and `.dmg.sha256` (or `SHA256SUMS`) for the current CPU architecture.
+//! 2. Stream-download the `.dmg` with progress reporting and verify its SHA-256 checksum.
+//! 3. Copy `Contents/Helpers/nya-server` outside the `.app` bundle as `nya-updater` and run
+//!    `nya-updater apply-update …` in a detached process group:
+//!    - wait for the GUI process to exit (if started from the GUI);
+//!    - silently mount the verified DMG read-only (`hdiutil attach -nobrowse -readonly`);
+//!    - verify the staged `.app` bundle structure and `nya-server --version`;
+//!    - back up the existing `.app` bundle via `ditto` and stage `.NyaRemoteControl.app.new`
+//!      (clearing `com.apple.quarantine`) before stopping the live service;
+//!    - atomically swap the `.app` bundle, re-register/restart `LaunchDaemon` + `LaunchAgent`
+//!      if installed, and verify the daemon answers on `/var/run/nyaremote-control.sock`
+//!      with the new version — automatically rolling back `backup.app` if anything fails;
+//!    - relaunch `NyaRemoteControl.app` as the console user when started from the GUI.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::install::{
+    console_user_uid, control_service, is_root, send_control_cmd, DAEMON_PLIST,
+};
+use crate::{SYSTEM_DATA_DIR, SYSTEM_LOG_DIR};
+
+/// Default GitHub repository publishing macOS `.dmg` releases.
+pub const MACOS_REPO: &str = "stevennight/NyaRemoteControl-macos";
+
+const MAX_API_BYTES: usize = 4 << 20;
+const MAX_SHA_BYTES: usize = 256 << 10;
+const MAX_DMG_BYTES: u64 = 1024 << 20;
+
+/// Progress callback: `(bytes_downloaded, total_bytes_if_known)`.
+pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
+
+/// Frontend-compatible update status (`common/web/src/lib/UpdateCard.svelte`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub state: String,
+    pub current: String,
+    pub latest: String,
+    pub notes: String,
+    pub page: String,
+    pub progress: u32,
+    pub message: String,
+    pub checked_unix: u64,
+}
+
+impl Default for UpdateInfo {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            current: env!("CARGO_PKG_VERSION").into(),
+            latest: String::new(),
+            notes: String::new(),
+            page: String::new(),
+            progress: 0,
+            message: String::new(),
+            checked_unix: 0,
+        }
+    }
+}
+
+impl UpdateInfo {
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "checking" | "downloading" | "installing"
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// SemVer without leading `v`.
+    pub version: String,
+    /// Markdown release notes.
+    pub notes: String,
+    /// HTML release page URL.
+    pub page: String,
+    /// Architecture-matched `.dmg` asset.
+    pub installer: Asset,
+    /// `<dmg>.sha256` or `SHA256SUMS` asset.
+    pub sha256: Asset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Outcome written by `nya-updater` so `nya-host-daemon` can record the result on startup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Outcome {
+    pub from: String,
+    pub to: String,
+    pub ok: bool,
+    pub rolled_back: bool,
+    pub message: String,
+    pub unix: u64,
+}
+
+impl Outcome {
+    pub fn system_path() -> PathBuf {
+        system_update_dir().join("result.json")
+    }
+
+    pub fn take_system() -> Option<Self> {
+        let p = Self::system_path();
+        let text = fs::read_to_string(&p).ok()?;
+        let _ = fs::remove_file(&p);
+        serde_json::from_str(&text).ok()
+    }
+}
+
+pub fn system_update_dir() -> PathBuf {
+    Path::new(SYSTEM_DATA_DIR).join("update")
+}
+
+pub fn user_update_dir() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("nya-update-{uid}"))
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn effective_repo() -> String {
+    std::env::var("NYA_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| MACOS_REPO.to_owned())
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<&str> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+}
+
+fn plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// Query GitHub Releases for the latest stable macOS release of `repo`.
+pub fn latest(repo: &str) -> Result<Release> {
+    if !valid_repo(repo) {
+        bail!("更新仓库配置无效：{repo}");
+    }
+    let api_base = std::env::var("NYA_UPDATE_API_BASE")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.github.com".into());
+    let url = format!("{api_base}/repos/{repo}/releases/latest");
+    let body = fetch_bytes(&url, "application/vnd.github+json", MAX_API_BYTES)
+        .context("查询 GitHub 最新版本")?;
+    parse_release_for_arch(&body, repo, std::env::consts::ARCH)
+}
+
+pub fn parse_release_for_arch(json_bytes: &[u8], repo: &str, arch: &str) -> Result<Release> {
+    let r: GhRelease = serde_json::from_slice(json_bytes).context("解析版本信息")?;
+    if r.draft || r.prerelease {
+        bail!("最新版本是草稿或预发布版");
+    }
+    let suffixes: &[&str] = match arch {
+        "aarch64" | "arm64" => &[
+            "_macos-arm64.dmg",
+            "_macos_arm64.dmg",
+            "_macos-aarch64.dmg",
+            "_macos_aarch64.dmg",
+            "_macos-universal.dmg",
+            "_macos_universal.dmg",
+        ],
+        "x86_64" => &[
+            "_macos-x86_64.dmg",
+            "_macos_x86_64.dmg",
+            "_macos-x64.dmg",
+            "_macos_x64.dmg",
+            "_macos-amd64.dmg",
+            "_macos_amd64.dmg",
+            "_macos-universal.dmg",
+            "_macos_universal.dmg",
+        ],
+        other => bail!("不支持自动更新的处理器架构：{other}"),
+    };
+
+    let mut found_dmg: Option<&GhAsset> = None;
+    'outer: for suffix in suffixes {
+        for a in &r.assets {
+            let lower = a.name.to_ascii_lowercase();
+            if plain_file_name(&a.name) && lower.ends_with(suffix) {
+                found_dmg = Some(a);
+                break 'outer;
+            }
+        }
+    }
+    let dmg = found_dmg.ok_or_else(|| anyhow!("{} 没有适用于当前 Mac ({arch}) 的 DMG 安装包", r.tag_name))?;
+    let per_file_sha = format!("{}.sha256", dmg.name);
+    let sha = r
+        .assets
+        .iter()
+        .find(|a| a.name == per_file_sha)
+        .or_else(|| r.assets.iter().find(|a| a.name == "SHA256SUMS"))
+        .ok_or_else(|| anyhow!("{} 缺少安装包 SHA-256 校验文件", r.tag_name))?;
+
+    let allow_custom = std::env::var_os("NYA_UPDATE_ALLOW_CUSTOM_URL").is_some();
+    if !allow_custom {
+        let expected_prefix = format!("https://github.com/{repo}/releases/download/");
+        for a in [dmg, sha] {
+            if !a
+                .browser_download_url
+                .to_ascii_lowercase()
+                .starts_with(&expected_prefix.to_ascii_lowercase())
+            {
+                bail!("{} 的下载地址不属于可信仓库 {repo}", a.name);
+            }
+        }
+    }
+
+    let version = r.tag_name.trim().trim_start_matches('v').to_owned();
+    if parse_version(&version).is_none() {
+        bail!("发布版本号格式无效：{}", r.tag_name);
+    }
+
+    Ok(Release {
+        version,
+        notes: r.body.unwrap_or_default(),
+        page: r.html_url,
+        installer: Asset {
+            name: dmg.name.clone(),
+            url: dmg.browser_download_url.clone(),
+            size: dmg.size,
+        },
+        sha256: Asset {
+            name: sha.name.clone(),
+            url: sha.browser_download_url.clone(),
+            size: sha.size,
+        },
+    })
+}
+
+/// SemVer comparison (`MAJOR.MINOR.PATCH[-PRE][+BUILD]`): returns true iff `candidate > current`.
+pub fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_version(candidate), parse_version(current)) {
+        (Some(a), Some(b)) => cmp_version(&a, &b) == std::cmp::Ordering::Greater,
+        _ => false,
+    }
+}
+
+type ParsedVersion<'a> = ([u64; 3], Option<&'a str>);
+
+fn parse_version(v: &str) -> Option<ParsedVersion<'_>> {
+    let v = v.trim().trim_start_matches('v');
+    let v = v.split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut n = [0u64; 3];
+    let mut parts = core.split('.');
+    for x in &mut n {
+        *x = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((n, pre))
+}
+
+fn cmp_version(a: &ParsedVersion, b: &ParsedVersion) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match a.0.cmp(&b.0) {
+        Equal => {}
+        o => return o,
+    }
+    match (a.1, b.1) {
+        (None, None) => Equal,
+        (None, Some(_)) => Greater,
+        (Some(_), None) => Less,
+        (Some(x), Some(y)) => {
+            let (mut xs, mut ys) = (x.split('.'), y.split('.'));
+            loop {
+                match (xs.next(), ys.next()) {
+                    (None, None) => return Equal,
+                    (None, Some(_)) => return Less,
+                    (Some(_), None) => return Greater,
+                    (Some(p), Some(q)) => {
+                        let o = match (p.parse::<u64>(), q.parse::<u64>()) {
+                            (Ok(m), Ok(n)) => m.cmp(&n),
+                            (Ok(_), Err(_)) => Less,
+                            (Err(_), Ok(_)) => Greater,
+                            (Err(_), Err(_)) => p.cmp(q),
+                        };
+                        if o != Equal {
+                            return o;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract the expected lowercase 64-char SHA-256 hex digest for `file_name`
+/// from either a single-file `.sha256` or a multi-line `SHA256SUMS` file.
+pub fn parse_expected_sha256(text: &str, file_name: &str) -> Option<String> {
+    // 1. Exact filename match in `sha256sum` / `shasum -a 256` format (`<hex>  <name>` or `<hex> *<name>`).
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r').trim();
+        if line.len() >= 66 {
+            let (hash, rest) = line.split_at(64);
+            if hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(name) = rest.strip_prefix("  ").or_else(|| rest.strip_prefix(" *")) {
+                    let base = Path::new(name.trim())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(name.trim());
+                    if base == file_name {
+                        return Some(hash.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    // 2. Single-hash `.sha256` file (`<64 hex>` or `<64 hex> <anything>` on a single non-empty line).
+    let non_empty: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if non_empty.len() == 1 && file_name != "SHA256SUMS" {
+        let tok = non_empty[0].split_whitespace().next()?;
+        if tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(tok.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("打开 {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn user_agent() -> String {
+    format!("NyaRemoteControl-macos/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Fetch a small HTTP(S) resource into memory via `/usr/bin/curl` (respects macOS Keychain & proxies).
+pub fn fetch_bytes(url: &str, accept: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
+            "-H",
+            &format!("Accept: {accept}"),
+            "-H",
+            &format!("User-Agent: {}", user_agent()),
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动 /usr/bin/curl")?;
+
+    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("curl stdout 不可用"))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("响应内容过大（超过 {limit} 字节）");
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let mut stderr_str = String::new();
+    if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_string(&mut stderr_str);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        let detail = stderr_str.trim();
+        if detail.is_empty() {
+            bail!("请求失败（curl 退出码 {:?}）", status.code());
+        } else {
+            bail!("请求失败：{detail}");
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch and parse the expected SHA-256 checksum for `release.installer`.
+pub fn fetch_expected_sha256(release: &Release) -> Result<String> {
+    let sha_bytes = fetch_bytes(&release.sha256.url, "application/octet-stream", MAX_SHA_BYTES)
+        .context("下载 SHA-256 校验文件")?;
+    let text = String::from_utf8_lossy(&sha_bytes);
+    parse_expected_sha256(&text, &release.installer.name)
+        .ok_or_else(|| anyhow!("校验文件 {} 中未找到 {} 的 SHA-256", release.sha256.name, release.installer.name))
+}
+
+/// Download `release.installer` into `dir` with streaming progress and SHA-256 verification.
+/// Reuses an existing file in `dir` if its SHA-256 already matches.
+pub fn download_installer(release: &Release, dir: &Path, progress: Progress) -> Result<PathBuf> {
+    if !plain_file_name(&release.installer.name) {
+        bail!("安装包文件名不安全：{}", release.installer.name);
+    }
+    fs::create_dir_all(dir).with_context(|| format!("创建更新目录 {}", dir.display()))?;
+    let want = fetch_expected_sha256(release)?;
+    let dest = dir.join(&release.installer.name);
+    if dest.is_file() && sha256_file(&dest).ok().as_deref() == Some(want.as_str()) {
+        let total = release.installer.size.max(1);
+        progress(total, Some(total));
+        return Ok(dest);
+    }
+
+    let part = dir.join(format!("{}.part-{}", release.installer.name, std::process::id()));
+    let _ = fs::remove_file(&part);
+
+    let dl_res = (|| -> Result<()> {
+        let mut child = Command::new("/usr/bin/curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                "--speed-time",
+                "30",
+                "--speed-limit",
+                "1024",
+                "-H",
+                "Accept: application/octet-stream",
+                "-H",
+                &format!("User-Agent: {}", user_agent()),
+                &release.installer.url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("无法启动 /usr/bin/curl 下载安装包")?;
+
+        let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("curl stdout 不可用"))?;
+        let mut file = File::create(&part).with_context(|| format!("创建 {}", part.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut done = 0u64;
+        let expected_total = (release.installer.size > 0).then_some(release.installer.size);
+
+        loop {
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            if done > MAX_DMG_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("安装包大小超过安全上限");
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])?;
+            progress(done, expected_total);
+        }
+        file.sync_all()?;
+
+        let mut stderr_str = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut stderr_str);
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            let detail = stderr_str.trim();
+            bail!(
+                "下载中断{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{detail}")
+                }
+            );
+        }
+        if done == 0 {
+            bail!("下载的安装包为空");
+        }
+        if release.installer.size > 0 && done != release.installer.size {
+            bail!(
+                "安装包大小不符（已下载 {} 字节，应为 {} 字节）",
+                done,
+                release.installer.size
+            );
+        }
+        let got = hex(&hasher.finalize());
+        if got != want {
+            bail!("安装包 SHA-256 校验失败（实际 {got}，应为 {want}），已丢弃");
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = dl_res {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    let _ = fs::remove_file(&dest);
+    fs::rename(&part, &dest).with_context(|| format!("保存安装包到 {}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Locate the enclosing `.app` bundle for an executable running inside
+/// `<App>.app/Contents/MacOS/<bin>` or `<App>.app/Contents/Helpers/...`.
+pub fn find_enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir.extension().and_then(|e| e.to_str()) == Some("app") {
+            // Skip nested `Contents/Helpers/NyaHostAgent.app` to find the outer `NyaRemoteControl.app`.
+            let is_nested_helper = dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("Helpers");
+            if !is_nested_helper && dir.join("Contents/Info.plist").is_file() {
+                return Some(dir.to_path_buf());
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Resolve the active `.app` bundle of the running executable (canonicalized if possible).
+pub fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let canonical = exe.canonicalize().unwrap_or(exe);
+    find_enclosing_app_bundle(&canonical)
+}
+
+/// Resolve the `.app` bundle referenced by `/Library/LaunchDaemons/com.nyaremote.host.daemon.plist`,
+/// falling back to `current_app_bundle()` or `/Applications/NyaRemoteControl.app`.
+pub fn installed_service_app_bundle() -> Option<PathBuf> {
+    if let Ok(raw) = fs::read_to_string(DAEMON_PLIST) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(inner) = trimmed
+                .strip_prefix("<string>")
+                .and_then(|s| s.strip_suffix("</string>"))
+            {
+                let p = Path::new(inner);
+                if let Some(app) = find_enclosing_app_bundle(p) {
+                    return Some(app);
+                }
+            }
+        }
+    }
+    current_app_bundle().or_else(|| {
+        let def = PathBuf::from("/Applications/NyaRemoteControl.app");
+        def.join("Contents/Info.plist").is_file().then_some(def)
+    })
+}
+
+pub fn is_on_dmg_volume(app_bundle: &Path) -> bool {
+    app_bundle.starts_with("/Volumes/")
+}
+
+pub fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".nyaremote-update-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn service_plist_installed() -> bool {
+    Path::new(DAEMON_PLIST).exists()
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub installer: PathBuf,
+    pub app_bundle: PathBuf,
+    pub work_dir: PathBuf,
+    pub from: String,
+    pub to: String,
+    pub service: bool,
+    pub wait_pid: Option<u32>,
+    pub relaunch_gui: bool,
+    pub relaunch_uid: Option<u32>,
+}
+
+fn prepare_updater_binary(app_bundle: &Path, work_dir: &Path) -> Result<PathBuf> {
+    let src = app_bundle.join("Contents/Helpers/nya-server");
+    if !src.is_file() {
+        bail!(
+            "当前应用缺少内置更新组件 {}，请从发布页手动下载新版本",
+            src.display()
+        );
+    }
+    fs::create_dir_all(work_dir).with_context(|| format!("创建更新工作目录 {}", work_dir.display()))?;
+    let dst = work_dir.join(format!("nya-updater-{}", std::process::id()));
+    fs::copy(&src, &dst).with_context(|| format!("准备更新程序 {}", dst.display()))?;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+    Ok(dst)
+}
+
+fn build_apply_args(opts: &LaunchOptions) -> Vec<String> {
+    let mut args = vec![
+        "apply-update".to_owned(),
+        "--installer".to_owned(),
+        opts.installer.to_string_lossy().into_owned(),
+        "--app-bundle".to_owned(),
+        opts.app_bundle.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        opts.work_dir.to_string_lossy().into_owned(),
+        "--from".to_owned(),
+        opts.from.clone(),
+        "--to".to_owned(),
+        opts.to.clone(),
+    ];
+    if opts.service {
+        args.push("--service".into());
+    }
+    if let Some(pid) = opts.wait_pid {
+        args.push("--wait-pid".into());
+        args.push(pid.to_string());
+    }
+    if opts.relaunch_gui {
+        args.push("--relaunch-gui".into());
+    }
+    if let Some(uid) = opts.relaunch_uid {
+        args.push("--relaunch-uid".into());
+        args.push(uid.to_string());
+    }
+    args
+}
+
+/// Spawn `nya-updater apply-update …` directly in a detached process group (current UID).
+pub fn launch_detached_updater(opts: &LaunchOptions) -> Result<()> {
+    let updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
+    if opts.service && is_root() {
+        let _ = fs::remove_file(Outcome::system_path());
+    }
+    let args = build_apply_args(opts);
+    Command::new(&updater)
+        .args(&args)
+        .current_dir(&opts.work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("启动独立更新程序 {}", updater.display()))?;
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Spawn `nya-updater apply-update …` with root privileges via macOS native admin prompt (`osascript`),
+/// detaching into the background immediately once authorized.
+pub fn launch_elevated_updater_via_osascript(opts: &LaunchOptions) -> Result<()> {
+    let updater = prepare_updater_binary(&opts.app_bundle, &opts.work_dir)?;
+    let mut parts = vec![shell_single_quote(&updater.to_string_lossy())];
+    for a in build_apply_args(opts) {
+        parts.push(shell_single_quote(&a));
+    }
+    let shell_cmd = format!("/usr/bin/nohup {} >/dev/null 2>&1 &", parts.join(" "));
+    let escaped = shell_cmd
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let script = format!("do shell script \"{escaped}\" with administrator privileges");
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .output()
+        .context("调用系统管理员授权窗口失败")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if err.contains("-128") || err.to_ascii_lowercase().contains("user canceled") {
+            bail!("已取消管理员授权");
+        }
+        bail!(
+            "{}",
+            if err.is_empty() {
+                format!("管理员授权失败（代码 {:?}）", out.status.code())
+            } else {
+                err
+            }
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyOptions {
+    pub installer: PathBuf,
+    pub app_bundle: PathBuf,
+    pub work_dir: PathBuf,
+    pub from: String,
+    pub to: String,
+    pub service: bool,
+    pub wait_pid: Option<u32>,
+    pub relaunch_gui: bool,
+    pub relaunch_uid: Option<u32>,
+}
+
+struct UpdateLogger {
+    file: Option<File>,
+}
+
+impl UpdateLogger {
+    fn open(work_dir: &Path) -> Self {
+        let log_path = if is_root() {
+            let _ = fs::create_dir_all(SYSTEM_LOG_DIR);
+            Path::new(SYSTEM_LOG_DIR).join("update.log")
+        } else {
+            let home = std::env::var("HOME").unwrap_or_default();
+            if !home.is_empty() {
+                let d = Path::new(&home).join("Library/Logs/NyaRemoteControl");
+                let _ = fs::create_dir_all(&d);
+                d.join("update.log")
+            } else {
+                work_dir.join("update.log")
+            }
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .or_else(|_| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(work_dir.join("update.log"))
+            })
+            .ok();
+        Self { file }
+    }
+
+    fn line(&mut self, msg: impl AsRef<str>) {
+        let ts = local_timestamp();
+        if let Some(f) = &mut self.file {
+            let _ = writeln!(f, "{ts} {}", msg.as_ref());
+            let _ = f.flush();
+        }
+    }
+}
+
+fn local_timestamp() -> String {
+    unsafe {
+        let t = unix_now() as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return format!("{t}");
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
+}
+
+struct DmgMountGuard {
+    mount_point: PathBuf,
+}
+
+impl Drop for DmgMountGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.mount_point)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_dir_all(&self.mount_point);
+    }
+}
+
+fn mount_dmg_readonly(dmg_path: &Path, work_dir: &Path) -> Result<DmgMountGuard> {
+    let mnt = work_dir.join(format!("mnt-{}-{}", std::process::id(), unix_now()));
+    fs::create_dir_all(&mnt).with_context(|| format!("创建挂载目录 {}", mnt.display()))?;
+    let out = Command::new("/usr/bin/hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noverify", "-mountpoint"])
+        .arg(&mnt)
+        .arg(dmg_path)
+        .stdin(Stdio::null())
+        .output()
+        .context("调用 hdiutil 挂载 DMG 失败")?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&mnt);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("挂载 DMG 失败：{stderr}");
+    }
+    Ok(DmgMountGuard { mount_point: mnt })
+}
+
+fn find_app_in_dir(dir: &Path, preferred_name: Option<&str>) -> Result<PathBuf> {
+    if let Some(pref) = preferred_name {
+        let cand = dir.join(pref);
+        if cand.is_dir() && cand.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Ok(cand);
+        }
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("读取挂载目录 {}", dir.display()))? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Ok(p);
+        }
+    }
+    bail!("DMG 安装包中未找到 .app 应用程序")
+}
+
+fn verify_staged_app_bundle(src_app: &Path, want_version: &str) -> Result<()> {
+    if !src_app.join("Contents/Info.plist").is_file() {
+        bail!("安装包缺少 Contents/Info.plist");
+    }
+    if !src_app.join("Contents/MacOS/NyaRemoteControl").is_file() {
+        bail!("安装包缺少主程序 Contents/MacOS/NyaRemoteControl");
+    }
+    let cli = src_app.join("Contents/Helpers/nya-server");
+    if !cli.is_file() {
+        bail!("安装包缺少 Contents/Helpers/nya-server");
+    }
+    let out = Command::new(&cli)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("运行 {} --version 失败", cli.display()))?;
+    if !out.status.success() {
+        bail!("新版本组件无法启动（退出码 {:?}）", out.status.code());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `clap` outputs `nya-server <version>`
+    let got = text
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| text.trim())
+        .trim_start_matches('v');
+    let want = want_version.trim().trim_start_matches('v');
+    if got != want {
+        bail!("安装包内的程序版本 ({got}) 与目标版本 ({want}) 不一致");
+    }
+    Ok(())
+}
+
+fn ditto_copy(src: &Path, dst: &Path) -> Result<()> {
+    let _ = fs::remove_dir_all(dst);
+    let out = Command::new("/usr/bin/ditto")
+        .arg(src)
+        .arg(dst)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("运行 ditto {} -> {}", src.display(), dst.display()))?;
+    if !out.status.success() {
+        bail!(
+            "复制应用包失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn clear_quarantine(app: &Path) {
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Swap a pre-staged `staged_app` (`.NyaRemoteControl.app.new` in the same parent directory)
+/// into `dst_app` atomically via `rename`.
+fn atomic_swap_staged_bundle(staged_app: &Path, dst_app: &Path) -> Result<()> {
+    let parent = dst_app
+        .parent()
+        .ok_or_else(|| anyhow!("目标路径没有父目录：{}", dst_app.display()))?;
+    let base = dst_app
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("无效的 .app 名称"))?;
+    let prev = parent.join(format!(".{base}.old"));
+    let _ = fs::remove_dir_all(&prev);
+
+    let had_dst = dst_app.exists();
+    if had_dst {
+        fs::rename(dst_app, &prev).with_context(|| format!("移开旧版本 {} 失败", dst_app.display()))?;
+    }
+    if let Err(e) = fs::rename(staged_app, dst_app) {
+        if had_dst {
+            let _ = fs::rename(&prev, dst_app);
+        }
+        let _ = fs::remove_dir_all(staged_app);
+        return Err(e).with_context(|| format!("替换新版本 {} 失败", dst_app.display()));
+    }
+    let _ = fs::remove_dir_all(&prev);
+    Ok(())
+}
+
+fn replace_app_bundle_from(src_app: &Path, dst_app: &Path) -> Result<()> {
+    let parent = dst_app
+        .parent()
+        .ok_or_else(|| anyhow!("目标路径没有父目录：{}", dst_app.display()))?;
+    let base = dst_app
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("无效的 .app 名称"))?;
+    let staged = parent.join(format!(".{base}.new"));
+    let _ = fs::remove_dir_all(&staged);
+    ditto_copy(src_app, &staged)?;
+    clear_quarantine(&staged);
+    atomic_swap_staged_bundle(&staged, dst_app)
+}
+
+fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn terminate_processes_under(bundle: &Path) -> usize {
+    let prefix = format!("{}/", bundle.to_string_lossy().trim_end_matches('/'));
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,comm="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut victims = Vec::new();
+    for raw in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = raw.trim();
+        let Some((pid_s, comm)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_s.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == me {
+            continue;
+        }
+        if comm.trim().starts_with(&prefix) {
+            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+                victims.push(pid);
+            }
+        }
+    }
+    if victims.is_empty() {
+        return 0;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for pid in &victims {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !wait_pid_exit(*pid, rem) {
+            unsafe {
+                let _ = libc::kill(*pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = wait_pid_exit(*pid, Duration::from_secs(2));
+        }
+    }
+    victims.len()
+}
+
+fn reinstall_and_verify_service(app_bundle: &Path, expected_version: &str, timeout: Duration) -> Result<()> {
+    let cli = app_bundle.join("Contents/Helpers/nya-server");
+    let helpers = app_bundle.join("Contents/Helpers");
+    let out = Command::new(&cli)
+        .args(["install", "--helpers-dir"])
+        .arg(&helpers)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("运行 {} install 失败", cli.display()))?;
+    if !out.status.success() {
+        bail!(
+            "重新安装后台服务失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let want = expected_version.trim().trim_start_matches('v');
+    let deadline = Instant::now() + timeout;
+    loop {
+        let last_err = match send_control_cmd("status_public", json!({})) {
+            Ok(val) => {
+                let ver = val
+                    .get("server_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('v');
+                if ver == want {
+                    return Ok(());
+                }
+                format!("服务当前版本为 {ver}（期望 {want}）")
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        if Instant::now() >= deadline {
+            bail!("{} 秒内未等到新版本 {want} 的后台服务就绪（{last_err}）", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+}
+
+fn relaunch_app_bundle(app_bundle: &Path, preferred_uid: Option<u32>, log: &mut UpdateLogger) {
+    let uid = preferred_uid.or_else(console_user_uid);
+    if is_root() {
+        if let Some(u) = uid.filter(|&u| u > 0) {
+            let status = Command::new("/bin/launchctl")
+                .args(["asuser", &u.to_string(), "/usr/bin/open", "-n", "-a"])
+                .arg(app_bundle)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                log.line(format!("relaunched {} as uid {u}", app_bundle.display()));
+                return;
+            }
+        }
+    }
+    match Command::new("/usr/bin/open")
+        .args(["-n", "-a"])
+        .arg(app_bundle)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => log.line(format!("relaunched {}", app_bundle.display())),
+        Ok(o) => log.line(format!(
+            "relaunch failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => log.line(format!("relaunch spawn error: {e}")),
+    }
+}
+
+/// Entry point of `nya-updater apply-update …`.
+pub fn apply_update(opts: ApplyOptions) -> Result<()> {
+    let _ = fs::create_dir_all(&opts.work_dir);
+    let mut log = UpdateLogger::open(&opts.work_dir);
+    log.line(format!(
+        "apply-update {} -> {}: installer={}, target={}, service={}, wait_pid={:?}, relaunch_gui={}",
+        opts.from,
+        opts.to,
+        opts.installer.display(),
+        opts.app_bundle.display(),
+        opts.service,
+        opts.wait_pid,
+        opts.relaunch_gui
+    ));
+
+    if let Some(pid) = opts.wait_pid {
+        if !wait_pid_exit(pid, Duration::from_secs(30)) {
+            log.line(format!("pid {pid} did not exit within 30s; proceeding to terminate bundle processes"));
+        }
+    } else {
+        // Give the running daemon/CLI time to flush its control socket response.
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+
+    let manage_service = opts.service && is_root() && service_plist_installed();
+    let backup_app = opts.work_dir.join("backup.app");
+    let mut outcome = Outcome {
+        from: opts.from.clone(),
+        to: opts.to.clone(),
+        unix: unix_now(),
+        ..Default::default()
+    };
+
+    let res = (|| -> Result<()> {
+        if opts.app_bundle.extension().and_then(|e| e.to_str()) != Some("app")
+            || !opts.app_bundle.join("Contents/Info.plist").is_file()
+        {
+            bail!("目标路径不是有效的 .app 应用包：{}", opts.app_bundle.display());
+        }
+        let parent = opts
+            .app_bundle
+            .parent()
+            .ok_or_else(|| anyhow!("目标 .app 缺少父目录"))?;
+        let base = opts
+            .app_bundle
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("目标 .app 名称无效"))?;
+
+        // 1. Mount DMG (or accept a directory containing a `.app` in tests) and validate the new bundle.
+        let (_guard, src_app) = if opts.installer.is_dir() {
+            (None, find_app_in_dir(&opts.installer, Some(base))?)
+        } else {
+            let g = mount_dmg_readonly(&opts.installer, &opts.work_dir)?;
+            let app = find_app_in_dir(&g.mount_point, Some(base))?;
+            (Some(g), app)
+        };
+        verify_staged_app_bundle(&src_app, &opts.to)?;
+        log.line(format!("verified new bundle inside DMG: {}", src_app.display()));
+
+        // 2. Back up current `.app` and pre-stage `.<App>.app.new` BEFORE stopping live services.
+        ditto_copy(&opts.app_bundle, &backup_app).context("备份旧版本应用")?;
+        log.line("backed up current .app bundle");
+
+        let staged_new = parent.join(format!(".{base}.new"));
+        ditto_copy(&src_app, &staged_new).context("写入暂存新版本应用")?;
+        clear_quarantine(&staged_new);
+        log.line("pre-staged new .app bundle and cleared quarantine xattr");
+
+        // 3. Stop service (if root & installed) and any remaining processes inside the old `.app`.
+        if manage_service {
+            let _ = control_service(false, true);
+            log.line("stopped LaunchDaemon & LaunchAgent");
+        }
+        let killed = terminate_processes_under(&opts.app_bundle);
+        if killed > 0 {
+            log.line(format!("terminated {killed} process(es) running under target bundle"));
+        }
+
+        // 4. Atomic swap `.<App>.app.new` -> `<App>.app`.
+        atomic_swap_staged_bundle(&staged_new, &opts.app_bundle)?;
+        log.line("atomically swapped .app bundle");
+
+        // 5. Re-register & verify LaunchDaemon + LaunchAgent if service was installed.
+        if manage_service {
+            reinstall_and_verify_service(&opts.app_bundle, &opts.to, Duration::from_secs(45))?;
+            log.line("new LaunchDaemon answered health check with target version");
+        }
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            outcome.ok = true;
+            outcome.message = format!("已静默更新到 {}", opts.to);
+            log.line("update succeeded");
+            let _ = fs::remove_dir_all(&backup_app);
+            if opts.installer.is_file() {
+                let _ = fs::remove_file(&opts.installer);
+            }
+        }
+        Err(e) => {
+            log.line(format!("update failed: {e:#}; rolling back"));
+            outcome.message = format!("更新到 {} 失败：{e:#}", opts.to);
+            if backup_app.join("Contents/Info.plist").is_file() {
+                let rb = (|| -> Result<()> {
+                    if manage_service {
+                        let _ = control_service(false, true);
+                    }
+                    let _ = terminate_processes_under(&opts.app_bundle);
+                    replace_app_bundle_from(&backup_app, &opts.app_bundle)?;
+                    if manage_service {
+                        reinstall_and_verify_service(
+                            &opts.app_bundle,
+                            &opts.from,
+                            Duration::from_secs(30),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                match rb {
+                    Ok(()) => {
+                        outcome.rolled_back = true;
+                        outcome.message.push_str(&format!("；已自动恢复到 {}", opts.from));
+                        log.line("rollback succeeded");
+                    }
+                    Err(rb_err) => {
+                        outcome
+                            .message
+                            .push_str(&format!("；恢复旧版本也失败：{rb_err:#}"));
+                        log.line(format!("rollback failed: {rb_err:#}"));
+                        if manage_service {
+                            let _ = control_service(true, false);
+                        }
+                    }
+                }
+            } else if manage_service {
+                let _ = control_service(true, false);
+            }
+        }
+    }
+
+    if is_root() {
+        let _ = fs::create_dir_all(system_update_dir());
+        if let Ok(text) = serde_json::to_string_pretty(&outcome) {
+            let _ = fs::write(Outcome::system_path(), text);
+        }
+    }
+
+    if opts.relaunch_gui {
+        relaunch_app_bundle(&opts.app_bundle, opts.relaunch_uid, &mut log);
+    }
+
+    // Best-effort remove our own copied updater binary before exiting.
+    if let Ok(me) = std::env::current_exe() {
+        if me
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("nya-updater"))
+        {
+            let _ = fs::remove_file(me);
+        }
+    }
+
+    if outcome.ok {
+        Ok(())
+    } else {
+        bail!("{}", outcome.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering() {
+        assert!(is_newer("0.3.6", "0.3.5"));
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(is_newer("1.0.0", "1.0.0-beta.2"));
+        assert!(is_newer("1.0.0-beta.10", "1.0.0-beta.2"));
+        assert!(is_newer("1.0.0-rc.1", "1.0.0-beta.9"));
+        assert!(!is_newer("0.3.5", "0.3.5"));
+        assert!(!is_newer("0.3.5", "0.3.5+git123"));
+        assert!(!is_newer("0.3.4", "0.3.5"));
+        assert!(!is_newer("invalid", "0.3.5"));
+    }
+
+    #[test]
+    fn parses_release_assets_for_arm64_and_x86_64() {
+        let repo = "stevennight/NyaRemoteControl-macos";
+        let json = br#"{
+            "tag_name": "v0.3.6",
+            "body": "- macOS silent update",
+            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.6",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "NyaRemoteControl_0.3.6_macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg",
+                    "size": 12345
+                },
+                {
+                    "name": "NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256",
+                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256",
+                    "size": 106
+                },
+                {
+                    "name": "NyaRemoteControl_0.3.6_macos-x86_64.dmg",
+                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/NyaRemoteControl_0.3.6_macos-x86_64.dmg",
+                    "size": 23456
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/download/v0.3.6/SHA256SUMS",
+                    "size": 250
+                }
+            ]
+        }"#;
+
+        let arm = parse_release_for_arch(json, repo, "aarch64").unwrap();
+        assert_eq!(arm.version, "0.3.6");
+        assert_eq!(arm.installer.name, "NyaRemoteControl_0.3.6_macos-arm64.dmg");
+        assert_eq!(
+            arm.sha256.name,
+            "NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256"
+        );
+
+        let x64 = parse_release_for_arch(json, repo, "x86_64").unwrap();
+        assert_eq!(x64.installer.name, "NyaRemoteControl_0.3.6_macos-x86_64.dmg");
+        assert_eq!(x64.sha256.name, "SHA256SUMS");
+
+        // Reject untrusted download host
+        let evil = br#"{
+            "tag_name": "v0.3.6",
+            "html_url": "https://github.com/stevennight/NyaRemoteControl-macos/releases/tag/v0.3.6",
+            "assets": [
+                {"name": "NyaRemoteControl_0.3.6_macos-arm64.dmg", "browser_download_url": "https://evil.example.com/a_macos-arm64.dmg", "size": 1},
+                {"name": "NyaRemoteControl_0.3.6_macos-arm64.dmg.sha256", "browser_download_url": "https://evil.example.com/a.sha256", "size": 1}
+            ]
+        }"#;
+        assert!(parse_release_for_arch(evil, repo, "aarch64").is_err());
+    }
+
+    #[test]
+    fn parses_single_and_multi_line_sha256_formats() {
+        let h1 = "ab".repeat(32);
+        let h2 = "cd".repeat(32);
+        assert_eq!(
+            parse_expected_sha256(
+                &format!("{h1}  NyaRemoteControl_0.3.6_macos-arm64.dmg\n"),
+                "NyaRemoteControl_0.3.6_macos-arm64.dmg"
+            ),
+            Some(h1.clone())
+        );
+        assert_eq!(
+            parse_expected_sha256(&h1.to_uppercase(), "NyaRemoteControl_0.3.6_macos-arm64.dmg"),
+            Some(h1.clone())
+        );
+        let sums = format!(
+            "{h1}  NyaRemoteControl_0.3.6_macos-x86_64.dmg\n{h2} *NyaRemoteControl_0.3.6_macos-arm64.dmg\n"
+        );
+        assert_eq!(
+            parse_expected_sha256(&sums, "NyaRemoteControl_0.3.6_macos-arm64.dmg"),
+            Some(h2)
+        );
+        assert_eq!(parse_expected_sha256(&sums, "missing.dmg"), None);
+    }
+
+    #[test]
+    fn locates_outer_app_bundle_from_main_and_helpers() {
+        let tmp = std::env::temp_dir().join(format!("nya-bundle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let app = tmp.join("NyaRemoteControl.app");
+        let nested = app.join("Contents/Helpers/NyaHostAgent.app/Contents/MacOS");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), b"plist").unwrap();
+        fs::write(
+            app.join("Contents/Helpers/NyaHostAgent.app/Contents/Info.plist"),
+            b"plist",
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_enclosing_app_bundle(&app.join("Contents/MacOS/NyaRemoteControl")),
+            Some(app.clone())
+        );
+        assert_eq!(
+            find_enclosing_app_bundle(&app.join("Contents/Helpers/nya-server")),
+            Some(app.clone())
+        );
+        assert_eq!(
+            find_enclosing_app_bundle(&nested.join("nya-host-agent")),
+            Some(app.clone())
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dmg_silent_replace_and_rollback_on_bad_version() {
+        let tmp = std::env::temp_dir().join(format!("nya-dmg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let install_root = tmp.join("Applications");
+        let work_dir = tmp.join("work");
+        let dmg_stage = tmp.join("dmg_stage");
+        fs::create_dir_all(&install_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&dmg_stage).unwrap();
+
+        let make_fake_app = |dir: &Path, ver: &str| -> PathBuf {
+            let app = dir.join("NyaRemoteControl.app");
+            fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(app.join("Contents/Helpers")).unwrap();
+            fs::write(app.join("Contents/Info.plist"), format!("version={ver}")).unwrap();
+            fs::write(
+                app.join("Contents/MacOS/NyaRemoteControl"),
+                format!("#!/bin/sh\necho app {ver}\n"),
+            )
+            .unwrap();
+            let cli = app.join("Contents/Helpers/nya-server");
+            fs::write(&cli, format!("#!/bin/sh\necho \"nya-server {ver}\"\n")).unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+            app
+        };
+
+        // Installed v0.3.5
+        let target_app = make_fake_app(&install_root, "0.3.5");
+        // Build a real macOS UDZO DMG containing v0.3.6
+        let _staged_app = make_fake_app(&dmg_stage, "0.3.6");
+        let dmg_path = tmp.join("NyaRemoteControl_0.3.6_macos-arm64.dmg");
+        let st = Command::new("/usr/bin/hdiutil")
+            .args(["create", "-volname", "NyaRemoteControlTest", "-srcfolder"])
+            .arg(&dmg_stage)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "hdiutil create failed");
+
+        // 1. Apply with mismatched target version ("0.9.9") -> fails before touching v0.3.5
+        let err = apply_update(ApplyOptions {
+            installer: dmg_path.clone(),
+            app_bundle: target_app.clone(),
+            work_dir: work_dir.clone(),
+            from: "0.3.5".into(),
+            to: "0.9.9".into(),
+            service: false,
+            wait_pid: None,
+            relaunch_gui: false,
+            relaunch_uid: None,
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap(),
+            "version=0.3.5"
+        );
+
+        // 2. Apply with matching target version ("0.3.6") -> mounts DMG silently and atomically replaces bundle
+        apply_update(ApplyOptions {
+            installer: dmg_path.clone(),
+            app_bundle: target_app.clone(),
+            work_dir: work_dir.clone(),
+            from: "0.3.5".into(),
+            to: "0.3.6".into(),
+            service: false,
+            wait_pid: None,
+            relaunch_gui: false,
+            relaunch_uid: None,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap(),
+            "version=0.3.6"
+        );
+        assert!(!dmg_path.exists(), "installer DMG cleaned up after successful apply");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -15,6 +15,19 @@ if CommandLine.arguments.contains("--check") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--request-screen-recording") {
+    let granted = CGRequestScreenCaptureAccess()
+    print("screenRecording=\(granted)")
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--request-accessibility") {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    let granted = AXIsProcessTrustedWithOptions(opts)
+    print("accessibility=\(granted)")
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--diag") {
     let gpuName = MTLCreateSystemDefaultDevice()?.name ?? "Apple GPU"
     let av1Hw = VideoToolboxEncoder.isAv1HardwareEncodeSupported
@@ -125,9 +138,14 @@ func takeAllPipelines() -> [SlotPipeline] {
     }
 }
 
+var lastReportedSr = hasScreenRecording
+var lastReportedAx = hasAccessibility
+
 func reportDisplaysAndHello() {
     let sr = CGPreflightScreenCaptureAccess()
     let ax = AXIsProcessTrusted()
+    lastReportedSr = sr
+    lastReportedAx = ax
     let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? "/tmp"
     bridge.sendAgentHello([
         "session_type": sessionType,
@@ -228,13 +246,14 @@ bridge.onStartCapture = { cfg in
                     bridge.sendAudioOpus(tsUs: tsUs, opus: opus)
                 }
             }
+            let activeVirtIds = DispatchQueue.main.sync { privacy.activeVirtualDisplayIds }
             try await pipe.capture.start(
                 displayId: displayId,
                 fps: fps,
                 captureAudio: captureAudio,
                 yuv444: requestedChroma == 2 && !wantHdr,
                 hdr10: wantHdr,
-                virtualDisplayIds: privacy.activeVirtualDisplayIds
+                virtualDisplayIds: activeVirtIds
             )
             let w = Int32(pipe.capture.capturedPixelWidth)
             let h = Int32(pipe.capture.capturedPixelHeight)
@@ -276,7 +295,7 @@ bridge.onStartCapture = { cfg in
                 pipe.encoder?.encode(pixelBuffer: pb, pts: pts, forceKeyframe: fk)
             }
             refreshCursorSlots()
-            NSLog("nya-host-agent slot=%d capture started (%dx%d @ %dfps, codec=%d, chroma=%d, hdr=%d)", slot, w, h, fps, enc.activeCodecId, enc.activeChromaId, enc.activeHdr10 ? 1 : 0)
+            NSLog("nya-host-agent slot=%d capture started (display=%u, %dx%d @ %dfps, codec=%d, chroma=%d, hdr=%d)", slot, pipe.capture.capturedDisplayId, w, h, fps, enc.activeCodecId, enc.activeChromaId, enc.activeHdr10 ? 1 : 0)
         } catch {
             NSLog("nya-host-agent slot=%d capture start failed: %@", slot, error.localizedDescription)
         }
@@ -315,7 +334,7 @@ bridge.onStopCapture = { cfg in
 }
 
 bridge.onDisplaySetup = { cfg in
-    privacy.applyDisplaySetup(cfg)
+    privacy.applyDisplaySetupSync(cfg)
 }
 
 bridge.onMicOpus = { _, opus in
@@ -470,6 +489,21 @@ clipboard.onFetchPromisedOffer = { tid in
     }
     return resPtr.pointee
 }
+
+// Periodically re-check live TCC status while any permission is missing so enabling Accessibility
+// in System Settings updates the daemon & UI automatically.
+let permPollTimer = DispatchSource.makeTimerSource(queue: .main)
+permPollTimer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3))
+permPollTimer.setEventHandler {
+    if lastReportedSr && lastReportedAx { return }
+    let sr = CGPreflightScreenCaptureAccess()
+    let ax = AXIsProcessTrusted()
+    if sr != lastReportedSr || ax != lastReportedAx {
+        NSLog("nya-host-agent TCC status changed (screenRecording=%d, accessibility=%d)", sr ? 1 : 0, ax ? 1 : 0)
+        reportDisplaysAndHello()
+    }
+}
+permPollTimer.resume()
 
 clipboard.start()
 bridge.start()

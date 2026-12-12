@@ -66,32 +66,48 @@ final class VirtualDisplayAndPrivacy {
     /// Apply `DisplaySetup` from the controlling client (`virtual_screens`, `physical_off`, `block_local_input`).
     func applyDisplaySetup(_ cfg: [String: Any]) {
         DispatchQueue.main.async {
-            self.disconnectRestoreWork?.cancel()
-            self.disconnectRestoreWork = nil
-
-            if cfg["restore_now"] as? Bool == true {
-                self.restoreEverythingImmediately()
-                return
-            }
-
-            let rawScreens = (cfg["virtual_screens"] as? [[String: Any]]) ?? []
-            let specs: [VirtualScreenSpec] = rawScreens.prefix(4).map { item in
-                let w = max(640, min(7680, (item["width"] as? Int ?? 1920) & ~1))
-                let h = max(480, min(4320, (item["height"] as? Int ?? 1080) & ~1))
-                let hz = Double(max(30, min(240, item["refresh_hz"] as? Int ?? 60)))
-                let scale = item["scale_percent"] as? Int ?? 0
-                let hiDPI = scale >= 150 || (scale == 0 && w >= 2560 && h >= 1440)
-                return VirtualScreenSpec(width: w, height: h, refreshHz: hz, hiDPI: hiDPI)
-            }
-
-            self.reconcileVirtualDisplays(specs: specs)
-
-            let physicalOff = (cfg["physical_off"] as? Bool ?? false) && !self.virtualScreens.isEmpty
-            let blockInput = cfg["block_local_input"] as? Bool ?? false
-
-            self.setPrivacyOverlay(enabled: physicalOff)
-            self.setBlockLocalInput(enabled: blockInput)
+            self.applyDisplaySetupOnMain(cfg)
         }
+    }
+
+    /// Synchronous variant called on the daemon IPC reader thread so that a subsequent
+    /// `START_CAPTURE` packet always sees the created/updated/destroyed virtual displays.
+    func applyDisplaySetupSync(_ cfg: [String: Any]) {
+        if Thread.isMainThread {
+            applyDisplaySetupOnMain(cfg)
+        } else {
+            DispatchQueue.main.sync {
+                self.applyDisplaySetupOnMain(cfg)
+            }
+        }
+    }
+
+    private func applyDisplaySetupOnMain(_ cfg: [String: Any]) {
+        self.disconnectRestoreWork?.cancel()
+        self.disconnectRestoreWork = nil
+
+        if cfg["restore_now"] as? Bool == true {
+            self.restoreEverythingImmediately()
+            return
+        }
+
+        let rawScreens = (cfg["virtual_screens"] as? [[String: Any]]) ?? []
+        let specs: [VirtualScreenSpec] = rawScreens.prefix(4).map { item in
+            let w = max(640, min(7680, (item["width"] as? Int ?? 1920) & ~1))
+            let h = max(480, min(4320, (item["height"] as? Int ?? 1080) & ~1))
+            let hz = Double(max(30, min(240, item["refresh_hz"] as? Int ?? 60)))
+            let scale = item["scale_percent"] as? Int ?? 0
+            let hiDPI = scale >= 150 || (scale == 0 && w >= 2560 && h >= 1440)
+            return VirtualScreenSpec(width: w, height: h, refreshHz: hz, hiDPI: hiDPI)
+        }
+
+        self.reconcileVirtualDisplays(specs: specs)
+
+        let physicalOff = (cfg["physical_off"] as? Bool ?? false) && !self.virtualScreens.isEmpty
+        let blockInput = cfg["block_local_input"] as? Bool ?? false
+
+        self.setPrivacyOverlay(enabled: physicalOff)
+        self.setBlockLocalInput(enabled: blockInput)
     }
 
     /// Called when the last client disconnects: immediately restores local keyboard/mouse and
@@ -221,13 +237,14 @@ final class VirtualDisplayAndPrivacy {
         }
 
         var modes: [AnyObject] = []
-        if let nativeMode = makeMode(w: spec.width, h: spec.height, hz: spec.refreshHz) {
-            modes.append(nativeMode)
-        }
         if spec.hiDPI && spec.width >= 1280 && spec.height >= 720 {
+            // Put logical half resolution first so macOS 2x HiDPI backs it with exact spec.width x spec.height pixels.
             if let logicalHalf = makeMode(w: spec.width / 2, h: spec.height / 2, hz: spec.refreshHz) {
                 modes.append(logicalHalf)
             }
+        }
+        if let nativeMode = makeMode(w: spec.width, h: spec.height, hz: spec.refreshHz) {
+            modes.append(nativeMode)
         }
         guard !modes.isEmpty else { return false }
 

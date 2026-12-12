@@ -19,8 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use nya_host_core::install::console_user_uid;
+use nya_host_core::install::{console_user_uid, is_root};
 use nya_host_core::invite::build_invite_json;
+use nya_host_core::update::{self as gh, Outcome as UpdateOutcome, Release as UpdateRelease, UpdateInfo};
 use nya_host_core::{agent_tag, HostConfig, PairedClient, PairedStore, RecentEvent};
 use nya_proto::frame::{datagram_type, stream_type, VideoFrameHeader};
 use nya_proto::framing::{expect_msg, read_msg, read_varint, write_msg, write_varint};
@@ -108,6 +109,9 @@ struct DaemonState {
     file_expected: Arc<filechan::Expected>,
     transfer_hub: Arc<transfer::TransferHub>,
     relay_agent: Option<HostRelayAgent>,
+    update_info: UpdateInfo,
+    update_release: Option<UpdateRelease>,
+    update_wake: Arc<tokio::sync::Notify>,
 }
 
 impl DaemonState {
@@ -261,6 +265,7 @@ impl DaemonState {
             "viewers": viewers,
             "recent": recent,
             "relay_status": relay_status,
+            "update": self.update_info,
         })
     }
 }
@@ -388,6 +393,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     let (video_tx, _) = broadcast::channel(96);
     let (audio_tx, _) = broadcast::channel(128);
     let (cursor_tx, _) = broadcast::channel(128);
+    let update_wake = Arc::new(tokio::sync::Notify::new());
     let mut init_state = DaemonState {
         data_dir: opts.data_dir.clone(),
         cfg,
@@ -424,13 +430,24 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         file_expected,
         transfer_hub,
         relay_agent: relay_agent.clone(),
+        update_info: UpdateInfo::default(),
+        update_release: None,
+        update_wake: update_wake.clone(),
     };
     if !listen_str.is_empty() {
         init_state.push_event("service", format!("服务已启动，监听 UDP/TCP {listen_str}"));
     }
+    if let Some(outcome) = UpdateOutcome::take_system() {
+        let kind = if outcome.ok { "service" } else { "other" };
+        init_state.push_event(kind, outcome.message.clone());
+        init_state.update_info.message = outcome.message;
+    }
     let state = Arc::new(Mutex::new(init_state));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // Periodic 12-hour GitHub release update check when `cfg.check_updates` is enabled.
+    spawn_daemon_update_checker(state.clone(), update_wake, shutdown_rx.clone());
 
     // 0. CUPS Virtual PDF Printer spool watcher (`print-spool` -> active operator `FilePurpose::Print`).
     {
@@ -1312,10 +1329,28 @@ async fn handle_quic_client(
                                 .displays
                                 .iter()
                                 .find(|d| d.id == req.display_id)
+                                .or_else(|| {
+                                    if req.display_id == 0 {
+                                        st.displays.iter().find(|d| d.is_virtual)
+                                    } else {
+                                        None
+                                    }
+                                })
                                 .or_else(|| st.displays.first())
                                 .cloned();
-                            let w = disp.as_ref().map(|d| d.width).unwrap_or(1920);
-                            let h = disp.as_ref().map(|d| d.height).unwrap_or(1080);
+                            let req_virt = if req.display_id == 0 {
+                                req.display_setup.as_ref().and_then(|ds| ds.virtual_screens.first())
+                            } else {
+                                None
+                            };
+                            let w = req_virt
+                                .map(|v| if v.width == 0 { 1920 } else { v.width })
+                                .or_else(|| disp.as_ref().map(|d| d.width))
+                                .unwrap_or(1920);
+                            let h = req_virt
+                                .map(|v| if v.height == 0 { 1080 } else { v.height })
+                                .or_else(|| disp.as_ref().map(|d| d.height))
+                                .unwrap_or(1080);
                             let dhdr = disp.as_ref().is_some_and(|d| d.hdr);
                             let av1 = st.agent_info.as_ref().is_some_and(|a| a.av1_hw);
                             (
@@ -1414,8 +1449,8 @@ async fn handle_quic_client(
                         if is_operator {
                             let mut st = state.lock().await;
                             if slot == 0 {
-                                if let Some(ds) = &req.display_setup {
-                                    if let Some(tx) = &st.agent_tx {
+                                if let Some(tx) = &st.agent_tx {
+                                    let setup_cmd = if let Some(ds) = &req.display_setup {
                                         let vscreens: Vec<Value> = ds
                                             .virtual_screens
                                             .iter()
@@ -1428,14 +1463,21 @@ async fn handle_quic_client(
                                                 })
                                             })
                                             .collect();
-                                        let setup_cmd = json!({
+                                        json!({
                                             "virtual_screens": vscreens,
                                             "physical_off": ds.physical_off,
                                             "block_local_input": ds.block_local_input,
                                             "restore_now": false,
-                                        });
-                                        let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
-                                    }
+                                        })
+                                    } else {
+                                        json!({
+                                            "virtual_screens": [],
+                                            "physical_off": false,
+                                            "block_local_input": false,
+                                            "restore_now": false,
+                                        })
+                                    };
+                                    let _ = tx.send((agent_tag::DISPLAY_SETUP_JSON, setup_cmd.to_string().into_bytes()));
                                 }
                                 if let Some(info) = &mut st.agent_info {
                                     let codec_label = match chosen_codec {
@@ -1927,6 +1969,25 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
         Err(e) => return json!({ "ok": false, "error": e.to_string() }),
     };
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+    match cmd {
+        "update_check" => {
+            let info = daemon_check_update(state).await;
+            return json!({ "ok": true, "data": info });
+        }
+        "update_apply" => {
+            return match daemon_apply_update(state).await {
+                Ok(msg) => json!({ "ok": true, "data": msg }),
+                Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+            };
+        }
+        "update_apply_dmg" => {
+            return match daemon_apply_verified_dmg(state, &req).await {
+                Ok(msg) => json!({ "ok": true, "data": msg }),
+                Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+            };
+        }
+        _ => {}
+    }
     let mut st = state.lock().await;
     match cmd {
         "status_public" => json!({
@@ -2028,8 +2089,12 @@ async fn handle_control_line(state: &Arc<Mutex<DaemonState>>, line: &str) -> Val
                             return json!({ "ok": false, "error": e.to_string() });
                         }
                         let port_changed = new_cfg.port != st.cfg.port || new_cfg.bind != st.cfg.bind;
+                        let enabled_updates = !st.cfg.check_updates && new_cfg.check_updates;
                         st.cfg = new_cfg;
                         let _ = st.cfg.save(&st.data_dir);
+                        if enabled_updates {
+                            st.update_wake.notify_one();
+                        }
                         if let Some(agent) = &st.relay_agent {
                             let port = st
                                 .listen
@@ -2110,4 +2175,235 @@ fn format_date_short(unix_sec: u64) -> String {
         }
         format!("{}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
     }
+}
+
+fn spawn_daemon_update_checker(
+    state: Arc<Mutex<DaemonState>>,
+    wake: Arc<tokio::sync::Notify>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
+    const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(FIRST_CHECK_AFTER) => {}
+        }
+        loop {
+            let should_check = state.lock().await.cfg.check_updates;
+            if should_check {
+                let _ = daemon_check_update(&state).await;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(CHECK_EVERY) => {}
+                _ = wake.notified() => {}
+            }
+        }
+    });
+}
+
+async fn daemon_check_update(state: &Arc<Mutex<DaemonState>>) -> UpdateInfo {
+    {
+        let mut st = state.lock().await;
+        if st.update_info.busy() {
+            return st.update_info.clone();
+        }
+        st.update_info.state = "checking".into();
+        st.update_info.current = env!("CARGO_PKG_VERSION").into();
+        st.update_info.message.clear();
+    }
+
+    let res = tokio::task::spawn_blocking(|| gh::latest(&gh::effective_repo()))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+
+    let mut st = state.lock().await;
+    st.update_info.current = env!("CARGO_PKG_VERSION").into();
+    match res {
+        Ok(rel) => {
+            let newer = gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION"));
+            let prev_latest = st.update_info.latest.clone();
+            st.update_info.state = if newer { "available" } else { "up_to_date" }.into();
+            st.update_info.latest = rel.version.clone();
+            st.update_info.notes = rel.notes.clone();
+            st.update_info.page = rel.page.clone();
+            st.update_info.checked_unix = gh::unix_now();
+            st.update_info.progress = 0;
+            st.update_info.message.clear();
+            if newer && prev_latest != rel.version {
+                st.push_event("service", format!("发现新版本 {}（当前 {}）", rel.version, env!("CARGO_PKG_VERSION")));
+            }
+            st.update_release = newer.then_some(rel);
+        }
+        Err(e) => {
+            tracing::warn!("daemon update check failed: {e:#}");
+            st.update_info.state = "failed".into();
+            st.update_info.message = format!("检查更新失败：{e:#}");
+        }
+    }
+    st.update_info.clone()
+}
+
+async fn daemon_apply_update(state: &Arc<Mutex<DaemonState>>) -> Result<String> {
+    if !is_root() {
+        anyhow::bail!("后台服务未以管理员（root）身份运行，无法静默替换系统服务");
+    }
+    let Some(app_bundle) = gh::installed_service_app_bundle() else {
+        anyhow::bail!("未找到已安装的 NyaRemoteControl.app 应用包，请从发布页下载 DMG 安装");
+    };
+    if gh::is_on_dmg_volume(&app_bundle) {
+        anyhow::bail!("当前程序位于只读 DMG 卷宗（{}），请先拖入“应用程序”文件夹", app_bundle.display());
+    }
+
+    let rel = {
+        let mut st = state.lock().await;
+        if st.update_info.busy() {
+            anyhow::bail!("正在检查或安装更新，请稍候");
+        }
+        let Some(rel) = st.update_release.clone() else {
+            anyhow::bail!("没有可安装的新版本（请先检查更新）");
+        };
+        st.update_info.state = "downloading".into();
+        st.update_info.progress = 0;
+        st.update_info.message.clear();
+        st.push_event("service", format!("开始下载新版本 {}", rel.version));
+        rel
+    };
+
+    let from = env!("CARGO_PKG_VERSION").to_owned();
+    let to = rel.version.clone();
+    let to_bg = to.clone();
+    let st_bg = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let work_dir = gh::system_update_dir();
+        let dl_dir = work_dir.join("download");
+        let fallback_total = rel.installer.size.max(1);
+        let mut last_pct = 0u32;
+        let res = gh::download_installer(&rel, &dl_dir, &mut |done, total| {
+            let pct = (done * 100 / total.unwrap_or(fallback_total).max(1)).min(100) as u32;
+            if pct != last_pct {
+                last_pct = pct;
+                if let Ok(mut guard) = st_bg.try_lock() {
+                    guard.update_info.progress = pct;
+                }
+            }
+        })
+        .and_then(|dmg| {
+            if let Ok(mut guard) = st_bg.try_lock() {
+                guard.update_info.state = "installing".into();
+                guard.update_info.progress = 100;
+                guard.update_info.message = format!("正在静默安装 {to_bg}，服务即将重启");
+                guard.push_event("service", format!("安装 {to_bg}：服务即将重启"));
+            }
+            gh::launch_detached_updater(&gh::LaunchOptions {
+                installer: dmg,
+                app_bundle,
+                work_dir,
+                from,
+                to: to_bg.clone(),
+                service: true,
+                wait_pid: None,
+                relaunch_gui: false,
+                relaunch_uid: None,
+            })
+        });
+
+        if let Err(e) = res {
+            tracing::warn!("daemon apply update failed: {e:#}");
+            if let Ok(mut guard) = st_bg.try_lock() {
+                guard.update_info.state = "failed".into();
+                guard.update_info.message = format!("更新失败：{e:#}");
+                guard.push_event("other", format!("更新到 {to_bg} 失败：{e:#}"));
+            }
+        }
+    });
+
+    Ok(format!("正在后台下载并静默更新到 {to}（完成后服务会自动重启）"))
+}
+
+/// Apply an already-downloaded DMG handed over by the local GUI:
+/// copies the DMG into a root-owned `0700` staging directory FIRST and re-verifies its SHA-256
+/// against GitHub Releases before launching `nya-updater`, eliminating `/tmp` TOCTOU risks.
+async fn daemon_apply_verified_dmg(state: &Arc<Mutex<DaemonState>>, req: &Value) -> Result<String> {
+    if !is_root() {
+        anyhow::bail!("后台服务未以 root 身份运行");
+    }
+    let dmg_src = PathBuf::from(
+        req.get("dmg_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("缺少 dmg_path"))?,
+    );
+    let req_bundle = PathBuf::from(
+        req.get("app_bundle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("缺少 app_bundle"))?,
+    );
+    let wait_pid = req.get("wait_pid").and_then(Value::as_u64).map(|n| n as u32);
+    let relaunch_uid = req.get("relaunch_uid").and_then(Value::as_u64).map(|n| n as u32);
+
+    let Some(expected_bundle) = gh::installed_service_app_bundle() else {
+        anyhow::bail!("未找到已安装的服务应用包");
+    };
+    let canon_req = req_bundle.canonicalize().unwrap_or(req_bundle);
+    let canon_exp = expected_bundle.canonicalize().unwrap_or(expected_bundle);
+    if canon_req != canon_exp {
+        anyhow::bail!(
+            "当前运行的应用 ({}) 与后台服务绑定的应用 ({}) 不一致",
+            canon_req.display(),
+            canon_exp.display()
+        );
+    }
+    if gh::is_on_dmg_volume(&canon_exp) {
+        anyhow::bail!("不能更新只读 DMG 卷宗中的应用");
+    }
+
+    let to_ver = tokio::task::spawn_blocking(move || -> Result<String> {
+        let work_dir = gh::system_update_dir();
+        let stage_dir = work_dir.join("staged");
+        std::fs::create_dir_all(&stage_dir)?;
+        let _ = std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+
+        let rel = gh::latest(&gh::effective_repo())?;
+        if !gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION")) {
+            anyhow::bail!("当前已是最新版本");
+        }
+        let want_sha = gh::fetch_expected_sha256(&rel)?;
+
+        let staged_dmg = stage_dir.join(&rel.installer.name);
+        std::fs::copy(&dmg_src, &staged_dmg)
+            .map_err(|e| anyhow::anyhow!("复制安装包到受保护目录失败：{e}"))?;
+        let _ = std::fs::set_permissions(&staged_dmg, std::fs::Permissions::from_mode(0o600));
+        let got_sha = gh::sha256_file(&staged_dmg)?;
+        if got_sha != want_sha {
+            let _ = std::fs::remove_file(&staged_dmg);
+            anyhow::bail!("安装包 SHA-256 校验未通过（实际 {got_sha}，期望 {want_sha}）");
+        }
+
+        gh::launch_detached_updater(&gh::LaunchOptions {
+            installer: staged_dmg,
+            app_bundle: canon_exp,
+            work_dir,
+            from: env!("CARGO_PKG_VERSION").into(),
+            to: rel.version.clone(),
+            service: true,
+            wait_pid,
+            relaunch_gui: true,
+            relaunch_uid,
+        })?;
+        Ok(rel.version)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+
+    {
+        let mut st = state.lock().await;
+        st.update_info.state = "installing".into();
+        st.update_info.progress = 100;
+        st.update_info.message = format!("正在静默安装 {to_ver}，服务即将重启");
+        st.push_event("service", format!("安装 {to_ver}：服务即将重启"));
+    }
+    Ok(format!("正在静默安装 {to_ver}"))
 }

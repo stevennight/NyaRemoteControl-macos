@@ -97,6 +97,18 @@ pub extern "C" fn nya_app_call_json(
 }
 
 #[no_mangle]
+pub extern "C" fn nya_app_poll_event(app: *mut AppController, timeout_ms: i32) -> *mut c_char {
+    if app.is_null() {
+        return std::ptr::null_mut();
+    }
+    let app = unsafe { &*app };
+    match app.poll_event(Duration::from_millis(timeout_ms.max(0) as u64)) {
+        Some(v) => into_c_string(v.to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn nya_parse_invite(text: *const c_char) -> *mut c_char {
     let text = cstr_to_string(text);
     let Some(inv) = nya_transport::invite::Invite::parse(&text) else {

@@ -12,6 +12,7 @@ use nya_host_core::install::{
     control_service, install_service, is_root, resolve_helpers_dir, send_control_cmd,
     service_state, uninstall_service, SvcState,
 };
+use nya_host_core::update::{self as gh, ApplyOptions, LaunchOptions, UpdateInfo};
 use nya_host_core::{computer_name, default_data_dir, HostConfig, PairedStore};
 use nya_transport::identity::Identity;
 use nya_transport::pairing::PairingKey;
@@ -77,6 +78,33 @@ enum Cmd {
     },
     /// 断开当前的远程连接
     Disconnect,
+    /// 检查新版本；加 --install 静默下载并安装（服务会自动停止、替换应用包、重启，失败自动恢复旧版本）
+    Update {
+        #[arg(long)]
+        install: bool,
+    },
+    /// 独立后台更新进程入口（由主程序或后台服务拷贝后启动）
+    #[command(name = "apply-update", hide = true)]
+    ApplyUpdate {
+        #[arg(long)]
+        installer: PathBuf,
+        #[arg(long)]
+        app_bundle: PathBuf,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        service: bool,
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        relaunch_gui: bool,
+        #[arg(long)]
+        relaunch_uid: Option<u32>,
+    },
     /// 运行被控端硬件、权限与音频诊断
     Diag {
         /// 把结果另存到文件
@@ -136,6 +164,28 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{msg}");
             Ok(())
         }
+        Cmd::Update { install } => cmd_update(install),
+        Cmd::ApplyUpdate {
+            installer,
+            app_bundle,
+            work_dir,
+            from,
+            to,
+            service,
+            wait_pid,
+            relaunch_gui,
+            relaunch_uid,
+        } => gh::apply_update(ApplyOptions {
+            installer,
+            app_bundle,
+            work_dir,
+            from,
+            to,
+            service,
+            wait_pid,
+            relaunch_gui,
+            relaunch_uid,
+        }),
         Cmd::Diag { out } => cmd_diag(out.as_deref()),
         Cmd::InstallPrinter { backend_src } => install_cups_printer(backend_src.as_deref()),
     }
@@ -235,6 +285,14 @@ fn print_status() -> Result<()> {
                 v.get("client_version").and_then(Value::as_str).unwrap_or(""),
                 v.get("remote_addr").and_then(Value::as_str).unwrap_or("")
             );
+        }
+    }
+
+    if let Some(upd) = data.get("update").and_then(Value::as_object) {
+        let st = upd.get("state").and_then(Value::as_str).unwrap_or("idle");
+        let latest = upd.get("latest").and_then(Value::as_str).unwrap_or("");
+        if st == "available" && !latest.is_empty() {
+            println!("新版本：发现 {latest}（运行 nya-server update --install 或在“关于与诊断”中静默更新）");
         }
     }
 
@@ -530,6 +588,99 @@ fn install_cups_printer(explicit_src: Option<&Path>) -> Result<()> {
     let _ = Command::new("/usr/sbin/cupsenable").arg("NyaRemoteControl_Printer").output();
     let _ = Command::new("/usr/sbin/cupsaccept").arg("NyaRemoteControl_Printer").output();
     println!("已安装打印机“打印到 NyaRemoteControl 客户端”");
+    Ok(())
+}
+
+fn cmd_update(install: bool) -> Result<()> {
+    // 1. Prefer delegating through the running LaunchDaemon when reachable.
+    if let Ok(val) = send_control_cmd("update_check", json!({})) {
+        if let Ok(info) = serde_json::from_value::<UpdateInfo>(val) {
+            println!(
+                "当前版本 {}，最新版本 {}",
+                info.current,
+                if info.latest.is_empty() { "未知" } else { &info.latest }
+            );
+            match info.state.as_str() {
+                "available" if install => match send_control_cmd("update_apply", json!({})) {
+                    Ok(v) => {
+                        println!("{}", v.as_str().unwrap_or("已启动静默更新"));
+                        return Ok(());
+                    }
+                    Err(e) if !is_root() => {
+                        bail!("{e:#}（可使用 sudo nya-server update --install 执行更新）");
+                    }
+                    Err(_) => {
+                        // Fall through to direct CLI update when we are already root.
+                    }
+                },
+                "available" => {
+                    println!("有新版本，运行 nya-server update --install 静默更新（{}）", info.page);
+                    return Ok(());
+                }
+                "failed" => bail!("{}", info.message),
+                _ => {
+                    println!("已经是最新版本");
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // 2. Standalone check & update (when background service is not running).
+    let current = env!("CARGO_PKG_VERSION");
+    let rel = gh::latest(&gh::effective_repo())?;
+    let newer = gh::is_newer(&rel.version, current);
+    println!("当前版本 {current}，最新版本 {}", rel.version);
+    if !newer {
+        println!("已经是最新版本");
+        return Ok(());
+    }
+    if !install {
+        println!("有新版本，运行 nya-server update --install 静默更新（{}）", rel.page);
+        return Ok(());
+    }
+
+    let Some(app_bundle) = gh::installed_service_app_bundle().or_else(gh::current_app_bundle) else {
+        bail!("未找到已安装的 NyaRemoteControl.app，请前往发布页下载 DMG：{}", rel.page);
+    };
+    if gh::is_on_dmg_volume(&app_bundle) {
+        bail!("当前程序位于只读 DMG 卷宗中，请先将 NyaRemoteControl.app 拖入“应用程序”文件夹");
+    }
+    let has_service = gh::service_plist_installed();
+    let parent_writable = app_bundle.parent().is_some_and(gh::dir_is_writable);
+    if (has_service || !parent_writable) && !is_root() {
+        bail!("替换应用包或更新后台服务需要管理员权限，请运行：sudo nya-server update --install");
+    }
+
+    let work_dir = if is_root() {
+        gh::system_update_dir()
+    } else {
+        gh::user_update_dir()
+    };
+    let dl_dir = work_dir.join("download");
+    println!("正在下载 {} …", rel.installer.name);
+    let mut last_pct = 0u32;
+    let total_hint = rel.installer.size.max(1);
+    let dmg = gh::download_installer(&rel, &dl_dir, &mut |done, total| {
+        let pct = (done * 100 / total.unwrap_or(total_hint).max(1)).min(100) as u32;
+        if pct >= last_pct + 10 || pct == 100 {
+            last_pct = pct;
+            println!("  下载进度：{pct}%");
+        }
+    })?;
+    println!("校验通过，正在启动独立后台更新程序替换 {} …", app_bundle.display());
+    gh::launch_detached_updater(&LaunchOptions {
+        installer: dmg,
+        app_bundle,
+        work_dir,
+        from: current.into(),
+        to: rel.version.clone(),
+        service: has_service,
+        wait_pid: None,
+        relaunch_gui: false,
+        relaunch_uid: None,
+    })?;
+    println!("后台静默更新已启动（目标版本 {}）", rel.version);
     Ok(())
 }
 
